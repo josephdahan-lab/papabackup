@@ -24,6 +24,19 @@
     </div>
 
     <div class="container">
+        <div class="section-title drives-title">
+            <span>Backup Drives</span>
+            <span class="drives-sub" id="drivesSub"></span>
+        </div>
+        <div class="drive-map" id="driveMap">
+            <div class="dm-col dm-nas">
+                <div class="dm-head">On the NAS</div>
+                <div id="dmFolders"></div>
+            </div>
+            <svg class="dm-links" id="dmLinks" aria-hidden="true"></svg>
+            <div class="dm-col dm-drives" id="dmDrives"><div class="dm-empty">Loading…</div></div>
+        </div>
+
         <div class="section-title">Backup Jobs</div>
         <div id="jobsGrid" class="jobs-grid"></div>
 
@@ -198,12 +211,15 @@
                             const safeSource = s.replace(/&/g,'&amp;').replace(/"/g,'&quot;');
                             const srcSize = sourceSizeMap[s];
                             const sizeTag = srcSize && !excluded ? `<span class="source-size">${esc(srcSize)}</span>` : '';
+                            const isFile = s.includes('.') && !s.endsWith('/');
+                            const expandBtn = !isFile && !excluded ? `<button class="subdir-expand-btn" data-job="${job.id}" data-source="${safeSource}" onclick="event.preventDefault(); toggleSubdirs(this.dataset.job, this.dataset.source, this)" title="Show subdirectories">&#9660;</button>` : '';
                             return `<label class="source-item${excluded ? ' excluded' : ''}" title="${esc(s)}">
                                 <input type="checkbox" ${excluded ? '' : 'checked'} data-job="${job.id}" data-source="${safeSource}" onchange="toggleSource(this.dataset.job, this.dataset.source, this.checked)">
-                                <span class="source-path">${esc(shortName)}</span>${sizeTag}
+                                <span class="source-path">${esc(shortName)}</span>${sizeTag}${expandBtn}
                             </label>`;
                         }).join('')}
                     </div>
+                    <div class="subdirs-container" id="subdirs-${job.id}" style="display:none;"></div>
                     <div class="job-size-row">
                         <div class="job-size">Total: <strong>${esc(sizeDisplay)}</strong></div>
                         <div class="job-size-actions">
@@ -242,9 +258,9 @@
                         <button class="btn btn-primary btn-sm" onclick="startBackup('${job.id}')" ${job.enabled ? '' : 'disabled'}>Backup Now</button>
                         <button class="btn btn-secondary btn-sm" onclick="showLog('${job.id}', '${esc(job.name)}')">Logs</button>
                         ${isCustom ? `<button class="btn btn-danger btn-sm" onclick="deleteJob('${job.id}')">Delete</button>` : ''}
-                        <div class="job-status" id="status-${job.id}">
-                            <span class="status-dot idle"></span> idle
-                        </div>
+                    </div>
+                    <div class="job-status" id="status-${job.id}">
+                        <span class="status-dot idle"></span> idle
                     </div>
                 `;
                 container.appendChild(card);
@@ -284,6 +300,44 @@
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify(update)
             });
+        }
+
+        async function toggleSubdirs(jobId, source, btn) {
+            const container = document.getElementById(`subdirs-${jobId}`);
+            if (container.style.display !== 'none' && container.dataset.source === source) {
+                container.style.display = 'none';
+                btn.innerHTML = '&#9660;';
+                return;
+            }
+            container.dataset.source = source;
+            container.style.display = 'block';
+            container.innerHTML = '<div style="color: var(--text-dim); font-size: 0.78rem; padding: 0.5rem;">Loading subdirectories...</div>';
+            btn.innerHTML = '&#9650;';
+
+            const res = await fetch(`/api/job/${jobId}/subdirs`);
+            const data = await res.json();
+            const entries = data.subdirs[source] || [];
+            const allJobs = [...(config.backup_jobs || []), ...(config.custom_jobs || [])];
+            const job = allJobs.find(j => j.id === jobId);
+            const excluded = job ? (job.excluded_sources || []) : [];
+
+            if (entries.length === 0) {
+                container.innerHTML = '<div style="color: var(--text-dim); font-size: 0.78rem; padding: 0.5rem;">No subdirectories found.</div>';
+                return;
+            }
+
+            let html = '<div class="subdirs-list">';
+            for (const e of entries) {
+                const isExcluded = excluded.includes(e.path);
+                const safeP = e.path.replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+                html += `<label class="subdir-item${isExcluded ? ' excluded' : ''}" title="${esc(e.path)}">
+                    <input type="checkbox" ${isExcluded ? '' : 'checked'} data-job="${jobId}" data-source="${safeP}" onchange="toggleSource(this.dataset.job, this.dataset.source, this.checked)">
+                    <span class="subdir-name">${esc(e.name)}</span>
+                    <span class="subdir-size">${esc(e.size)}</span>
+                </label>`;
+            }
+            html += '</div>';
+            container.innerHTML = html;
         }
 
         async function toggleSource(jobId, source, included) {
@@ -502,7 +556,174 @@
             document.getElementById('themeBtn').innerHTML = theme === 'dark' ? '&#9790;' : '&#9728;';
         }
 
+        // ---------------- Backup drives ----------------
+        const DRIVE_COLORS = {Media: 'var(--accent)', Home: 'var(--orange)', Offsite: 'var(--green)'};
+        const FOLDER_LABELS = {IMMICH: 'Immich database', 'HomeVideos/OldTapes': 'OldTapes', homeassistant: 'Home Assistant', backups: 'Vaultwarden backups', archive: 'archive', '.papaframe': 'PapaFrame data', 'Backup/precision': 'precision system'};
+        let drivesData = null, drivesTimer = null;
+
+        function fmtBytes(b) {
+            if (b == null) return '…';
+            if (b >= 1e12) return (b / 1e12).toFixed(2) + ' TB';
+            if (b >= 1e9) return (b / 1e9).toFixed(b >= 1e11 ? 0 : 1) + ' GB';
+            return Math.round(b / 1e6) + ' MB';
+        }
+        function ago(iso) {
+            const s = (Date.now() - new Date(iso)) / 1000;
+            if (s < 90) return 'just now';
+            if (s < 3600) return Math.round(s / 60) + ' min ago';
+            if (s < 86400 * 1.5) return Math.round(s / 3600) + ' h ago';
+            return Math.round(s / 86400) + ' days ago';
+        }
+        function when(iso) {
+            return new Date(iso).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+        }
+        const DRIVE_ICON = `<svg viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="3" width="22" height="26" rx="3"/><circle cx="16" cy="13" r="5"/><circle cx="16" cy="13" r="1" fill="currentColor"/><path d="M10 24h6"/><circle cx="22" cy="24" r="1" fill="currentColor" stroke="none"/></svg>`;
+
+        async function loadDrives() {
+            try {
+                const res = await fetch('/api/drives');
+                drivesData = await res.json();
+                renderDrives();
+            } catch (e) { /* keep last view */ }
+            clearTimeout(drivesTimer);
+            const busy = drivesData && drivesData.drives.some(d => d.running);
+            drivesTimer = setTimeout(loadDrives, busy ? 10000 : 60000);
+        }
+
+        function renderDrives() {
+            const drives = drivesData.drives;
+            // left column: each NAS folder once, with coloured dots for the drives it goes to
+            const folders = [];
+            drives.forEach(d => d.folders.forEach(f => {
+                let e = folders.find(x => x.source === f.source);
+                if (!e) folders.push(e = {source: f.source, bytes: f.bytes, drives: []});
+                e.drives.push(d.label);
+            }));
+            const order = ['Pictures', 'Videos', 'Music', 'IMMICH', 'HomeVideos', 'HomeVideos/OldTapes', 'WorkVideos', 'Backup', 'homeassistant', 'backups', 'archive', '.papaframe'];
+            folders.sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source));
+            document.getElementById('dmFolders').innerHTML = folders.map(f => `
+                <div class="dm-folder${f.source.includes('/') ? ' sub' : ''}" data-src="${esc(f.source)}">
+                    <span class="dm-fname">${f.source.includes('/') ? '↳ ' : ''}${esc(FOLDER_LABELS[f.source] || f.source)}</span>
+                    <span class="dm-fsize">${fmtBytes(f.bytes)}</span>
+                    <span class="dm-dots">${f.drives.map(l => `<i style="background:${DRIVE_COLORS[l]}" title="${l}"></i>`).join('')}</span>
+                    ${f.source === 'Backup' && drivesData.system ? `<span class="dm-sys ${drivesData.system.ok ? 'ok' : 'fail'}" title="${esc(drivesData.system.text)}">${drivesData.system.ok ? '✓' : '✗'} includes precision system backup, ${ago(drivesData.system.at)}</span>` : ''}
+                </div>`).join('');
+
+            document.getElementById('dmDrives').innerHTML = drives.map(d => {
+                const color = DRIVE_COLORS[d.label];
+                let pill, cls;
+                if (d.running) { pill = 'Backing up now'; cls = 'run'; }
+                else if (d.connected) { pill = 'Plugged in'; cls = 'on'; }
+                else if (d.note) { pill = 'Not set up'; cls = 'off'; }
+                else { pill = 'Not plugged in'; cls = 'off'; }
+                const cap = d.capacity;
+                const used = cap ? cap.total - cap.free : 0;
+                const capBar = cap ? `
+                    <div class="dc-bar" title="${fmtBytes(used)} used of ${fmtBytes(cap.total)}"><div style="width:${(used / cap.total * 100).toFixed(1)}%;background:${color}"></div></div>
+                    <div class="dc-barlbl"><span>${fmtBytes(used)} used</span><span>${fmtBytes(cap.free)} free of ${fmtBytes(cap.total)}${d.connected ? '' : ' (when last plugged in)'}</span></div>`
+                    : `<div class="dc-bar empty"></div><div class="dc-barlbl"><span>Backup set: ${fmtBytes(d.source_bytes)}</span><span>${d.size} drive</span></div>`;
+
+                let last;
+                if (d.last) {
+                    const age = (Date.now() - new Date(d.last.finished)) / 86400000;
+                    const stale = age > 90 ? 'bad' : age > 30 ? 'warn' : '';
+                    last = `<div class="dc-last ${d.last.ok ? 'ok' : 'fail'} ${stale}">
+                        <b>${d.last.ok ? '✓' : '✗'} Last backup ${ago(d.last.finished)}</b>
+                        <span>${when(d.last.finished)}${d.last.ok ? '' : ' — finished with problems'}${stale ? ' — time to plug it in' : ''}</span></div>`;
+                } else {
+                    last = `<div class="dc-last none"><b>No backup yet</b>${d.current ? `<span>First backup started ${when(d.current.started)}</span>` : ''}</div>`;
+                }
+
+                let prog = '';
+                if (d.running && d.current) {
+                    const done = d.current.used || 0, pct = Math.min(99, done / Math.max(1, d.source_bytes) * 100);
+                    const mins = (Date.now() - new Date(d.current.started)) / 60000;
+                    const rate = done / Math.max(1, mins);           // bytes per minute
+                    const eta = rate > 0 ? (d.source_bytes - done) / rate / 60 : null;
+                    prog = `<div class="dc-prog"><div class="dc-bar thin"><div class="anim" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
+                        <div class="dc-barlbl"><span>${fmtBytes(done)} of ≈${fmtBytes(d.source_bytes)} copied (${pct.toFixed(0)}%)</span><span>${eta ? '≈ ' + (eta >= 1 ? eta.toFixed(0) + ' h' : Math.round(eta * 60) + ' min') + ' left' : ''}</span></div></div>`;
+                }
+
+                const rows = d.folders.map(f => {
+                    let st = '';
+                    if (f.state === 'copying') st = '<span class="fs copying">copying…</span>';
+                    else if (f.state === 'done') st = '<span class="fs ok">✓ done</span>';
+                    else if (f.state === 'pending') st = '<span class="fs">waiting</span>';
+                    else if (f.last) st = `<span class="fs ${f.last.ok ? 'ok' : 'fail'}" title="${esc(f.last.copied_files + ' files copied (' + f.last.copied + '), ' + f.last.removed + ' removed')}">${f.last.ok ? '✓' : '✗'} ${f.last.copied_files === '0' ? 'no changes' : esc(f.last.copied) + ' copied'}</span>`;
+                    const also = f.also_on.length ? `<span class="also" title="Also on the ${f.also_on.join(', ')} drive">+${f.also_on.map(l => `<i style="background:${DRIVE_COLORS[l]}"></i>`).join('')}</span>` : '';
+                    return `<li><span class="fn">${esc(FOLDER_LABELS[f.source] || f.name)}${also}</span><span class="fb">${fmtBytes(f.bytes)}</span>${st}</li>`;
+                }).join('');
+
+                const hist = d.history.length > 1 ? `<div class="dc-hist" title="Recent backups">${d.history.slice(0, 10).reverse().map(h => `<i class="${h.ok ? 'ok' : 'fail'}" title="${when(h.finished)}${h.ok ? '' : ' (problems)'}"></i>`).join('')}</div>` : '';
+                const health = d.last && d.last.health ? `<div class="dc-health">Drive health: ${esc(d.last.health)}</div>` : '';
+
+                return `<div class="drive-card" data-label="${d.label}" style="--dc:${color}">
+                    <div class="dc-head">
+                        <div class="dc-icon">${DRIVE_ICON}</div>
+                        <div class="dc-title"><div class="dc-name">${esc(d.name)} <span class="dc-size">${d.size}</span></div>
+                            <div class="dc-meta">Label “${d.label}” · ${esc(d.where)}${d.mount ? ' · ' + esc(d.mount) : ''}</div></div>
+                        <span class="dc-pill ${cls}">${pill}</span>
+                    </div>
+                    ${d.note ? `<div class="dc-note">${esc(d.note)}</div>` : ''}
+                    ${capBar}${prog}${last}${hist}
+                    <ul class="dc-folders">${rows}</ul>
+                    ${health}
+                    <div class="dc-actions">
+                        <button class="btn btn-primary btn-sm" onclick="startDriveBackup('${d.label}')" ${d.connected && !d.running ? '' : 'disabled'} title="${d.connected ? '' : 'Plug the drive in first'}">Back up now</button>
+                        <button class="btn btn-secondary btn-sm" onclick="showDriveLog('${d.label}')">Log</button>
+                    </div>
+                </div>`;
+            }).join('');
+
+            const anyRun = drives.find(d => d.running);
+            document.getElementById('drivesSub').textContent = anyRun ? `Backing up to ${anyRun.name}…`
+                : 'Plug a drive in and press “Back up now” — only changes are copied';
+            requestAnimationFrame(drawDriveLinks);
+        }
+
+        function drawDriveLinks() {
+            const svg = document.getElementById('dmLinks');
+            const map = document.getElementById('driveMap');
+            if (!drivesData || getComputedStyle(svg).display === 'none') return;
+            const box = map.getBoundingClientRect(), sb = svg.getBoundingClientRect();
+            svg.setAttribute('viewBox', `0 0 ${sb.width} ${sb.height}`);
+            let paths = '';
+            drivesData.drives.forEach(d => {
+                const card = map.querySelector(`.drive-card[data-label="${d.label}"]`);
+                if (!card) return;
+                const cb = card.getBoundingClientRect();
+                const ty = cb.top - sb.top + 34;
+                d.folders.forEach((f, i) => {
+                    const el = map.querySelector(`.dm-folder[data-src="${CSS.escape(f.source)}"]`);
+                    if (!el) return;
+                    const fb = el.getBoundingClientRect();
+                    const fy = fb.top - sb.top + fb.height / 2, x1 = fb.right - sb.left;
+                    const x2 = sb.width, ty2 = ty + (i - (d.folders.length - 1) / 2) * 5;
+                    const live = f.state === 'copying';
+                    paths += `<path d="M${x1} ${fy} C ${sb.width * 0.5} ${fy}, ${sb.width * 0.5} ${ty2}, ${x2} ${ty2}" stroke="${DRIVE_COLORS[d.label]}" class="${live ? 'live' : ''} ${d.connected || d.last ? '' : 'faint'}"/>`;
+                });
+            });
+            svg.innerHTML = paths;
+        }
+        window.addEventListener('resize', () => requestAnimationFrame(drawDriveLinks));
+
+        async function startDriveBackup(label) {
+            const res = await fetch(`/api/drives/${label}/backup`, {method: 'POST'});
+            const data = await res.json();
+            toast(res.ok ? 'Backup started' : (data.error || 'Could not start'), res.ok ? 'success' : 'error');
+            setTimeout(loadDrives, 3000);
+        }
+
+        async function showDriveLog(label) {
+            document.getElementById('logModalTitle').textContent = `${label} drive — latest backup log`;
+            const res = await fetch(`/api/drives/${label}/log`);
+            const data = await res.json();
+            document.getElementById('logContent').textContent = data.log;
+            document.getElementById('logModal').classList.add('active');
+        }
+
         updateThemeIcon();
+        loadDrives();
         loadConfig();
         loadSizes();
         checkGdrive();

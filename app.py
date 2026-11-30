@@ -245,44 +245,55 @@ def compute_all_sizes():
     all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
 
     for job in all_jobs:
-        job_id = job["id"]
-        per_source = []
-        total_bytes = 0
-
-        for src in get_active_sources(job):
-            if not os.path.exists(src):
-                continue
-            if os.path.isfile(src):
-                sz = os.path.getsize(src)
-                total_bytes += sz
-                per_source.append({"path": src, "size": format_size(sz)})
-                continue
-            try:
-                du_cmd = ["du", "-sb"]
-                for exc in job.get("excludes", []):
-                    du_cmd.append(f"--exclude={exc}")
-                du_cmd.append(src)
-                result = subprocess.run(
-                    du_cmd, capture_output=True, text=True, timeout=120
-                )
-                if result.returncode == 0:
-                    sz = int(result.stdout.split()[0])
-                    total_bytes += sz
-                    per_source.append({"path": src, "size": format_size(sz)})
-            except Exception:
-                per_source.append({"path": src, "size": "unknown"})
-
-        with sizes_lock:
-            cached_sizes[job_id] = {
-                "total": format_size(total_bytes),
-                "sources": per_source,
-                "computed_at": datetime.now().isoformat(),
-            }
+        _compute_sizes_for_job(job)
 
     with sizes_lock:
         save_sizes_cache()
 
     sizes_computing = False
+
+
+def _compute_sizes_for_job(job):
+    """Compute sizes for a single job and store in cached_sizes."""
+    job_id = job["id"]
+    per_source = []
+    total_bytes = 0
+    subdir_exc = get_subdir_excludes(job)
+
+    for src in get_active_sources(job):
+        if not os.path.exists(src):
+            continue
+        if os.path.isfile(src):
+            sz = os.path.getsize(src)
+            total_bytes += sz
+            per_source.append({"path": src, "size": format_size(sz)})
+            continue
+        try:
+            du_cmd = ["du", "-sb"]
+            for exc in job.get("excludes", []):
+                du_cmd.append(f"--exclude={exc}")
+            for exc in subdir_exc:
+                du_cmd.append(f"--exclude={exc}")
+            du_cmd.append(src)
+            result = subprocess.run(
+                du_cmd, capture_output=True, text=True, timeout=120
+            )
+            last_line = result.stdout.strip().split("\n")[-1] if result.stdout.strip() else ""
+            if last_line and last_line.split()[0].isdigit():
+                sz = int(last_line.split()[0])
+                total_bytes += sz
+                per_source.append({"path": src, "size": format_size(sz)})
+            else:
+                per_source.append({"path": src, "size": "unknown"})
+        except Exception:
+            per_source.append({"path": src, "size": "unknown"})
+
+    with sizes_lock:
+        cached_sizes[job_id] = {
+            "total": format_size(total_bytes),
+            "sources": per_source,
+            "computed_at": datetime.now().isoformat(),
+        }
 
 
 def check_rclone():
@@ -327,6 +338,8 @@ def build_rsync_cmd(job, source, target, date_from=None, date_to=None):
 
     for exc in job.get("excludes", []):
         cmd.extend(["--exclude", exc])
+    for exc in get_subdir_excludes(job):
+        cmd.extend(["--exclude", exc])
 
     if date_from or date_to:
         filter_file = LOG_DIR / f"{job['id']}_filelist.txt"
@@ -362,6 +375,23 @@ def build_rsync_cmd(job, source, target, date_from=None, date_to=None):
 def get_active_sources(job):
     excluded = set(job.get("excluded_sources", []))
     return [s for s in job.get("sources", []) if s not in excluded]
+
+
+def get_subdir_excludes(job):
+    """Get rsync/rclone exclude patterns for excluded subdirectories."""
+    excluded = job.get("excluded_sources", [])
+    sources = job.get("sources", [])
+    subdir_excludes = []
+    for exc_path in excluded:
+        if exc_path in sources:
+            continue
+        for src in sources:
+            src_norm = src.rstrip("/") + "/"
+            if exc_path.startswith(src_norm):
+                rel = os.path.relpath(exc_path, src_norm.rstrip("/"))
+                subdir_excludes.append(rel)
+                break
+    return subdir_excludes
 
 
 def run_cmd_with_progress(job_id, cmd, source_name, progress_prefix):
@@ -506,6 +536,8 @@ def run_backup(job, date_from=None, date_to=None):
                         "--stats", "1s", "--stats-one-line", "-v",
                     ]
                     for exc in job.get("excludes", []):
+                        cmd.extend(["--exclude", exc])
+                    for exc in get_subdir_excludes(job):
                         cmd.extend(["--exclude", exc])
 
                     if date_from:
@@ -674,45 +706,13 @@ def refresh_sizes():
 
 def compute_job_sizes(job_id):
     """Compute sizes for a single job."""
-    global sizes_computing
     config = load_config()
     all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
     job = next((j for j in all_jobs if j["id"] == job_id), None)
     if not job:
         return
-
-    per_source = []
-    total_bytes = 0
-
-    for src in get_active_sources(job):
-        if not os.path.exists(src):
-            continue
-        if os.path.isfile(src):
-            sz = os.path.getsize(src)
-            total_bytes += sz
-            per_source.append({"path": src, "size": format_size(sz)})
-            continue
-        try:
-            du_cmd = ["du", "-sb"]
-            for exc in job.get("excludes", []):
-                du_cmd.append(f"--exclude={exc}")
-            du_cmd.append(src)
-            result = subprocess.run(
-                du_cmd, capture_output=True, text=True, timeout=120
-            )
-            if result.returncode == 0:
-                sz = int(result.stdout.split()[0])
-                total_bytes += sz
-                per_source.append({"path": src, "size": format_size(sz)})
-        except Exception:
-            per_source.append({"path": src, "size": "unknown"})
-
+    _compute_sizes_for_job(job)
     with sizes_lock:
-        cached_sizes[job_id] = {
-            "total": format_size(total_bytes),
-            "sources": per_source,
-            "computed_at": datetime.now().isoformat(),
-        }
         save_sizes_cache()
 
 
@@ -849,6 +849,80 @@ def get_filtered_files():
     })
 
 
+@app.route("/api/job/<job_id>/subdirs", methods=["GET"])
+def get_job_subdirs(job_id):
+    """List top-level subdirectories for each source in a job, with sizes."""
+    config = load_config()
+    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
+    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+
+    result = {}
+    for src in job.get("sources", []):
+        if not os.path.exists(src) or os.path.isfile(src):
+            continue
+        original_src = src
+        src = src.rstrip("/") + "/"
+        entries = []
+        try:
+            for entry in sorted(os.scandir(src), key=lambda e: e.name):
+                if entry.is_symlink():
+                    continue
+                path = entry.path
+                if entry.is_file():
+                    entries.append({
+                        "path": path,
+                        "name": entry.name,
+                        "size": format_size(entry.stat().st_size),
+                        "is_dir": False,
+                    })
+                elif entry.is_dir():
+                    skip = False
+                    for exc in job.get("excludes", []):
+                        if exc.rstrip("/") == entry.name:
+                            skip = True
+                            break
+                    if skip:
+                        continue
+                    try:
+                        du_cmd = ["du", "-sb"]
+                        for exc in job.get("excludes", []):
+                            du_cmd.append(f"--exclude={exc}")
+                        du_cmd.append(path)
+                        du_result = subprocess.run(
+                            du_cmd, capture_output=True, text=True, timeout=30
+                        )
+                        last_line = du_result.stdout.strip().split("\n")[-1] if du_result.stdout.strip() else ""
+                        if last_line and last_line.split()[0].isdigit():
+                            sz = last_line.split()[0]
+                            entries.append({
+                                "path": path,
+                                "name": entry.name + "/",
+                                "size": format_size(int(sz)),
+                                "is_dir": True,
+                            })
+                        else:
+                            entries.append({
+                                "path": path,
+                                "name": entry.name + "/",
+                                "size": "unknown",
+                                "is_dir": True,
+                            })
+                    except subprocess.TimeoutExpired:
+                        entries.append({
+                            "path": path,
+                            "name": entry.name + "/",
+                            "size": "calculating...",
+                            "is_dir": True,
+                        })
+        except PermissionError:
+            pass
+        result[original_src] = entries
+
+    return jsonify({"subdirs": result})
+
+
 @app.route("/api/gdrive/status", methods=["GET"])
 def gdrive_status():
     has_rclone = check_rclone()
@@ -900,9 +974,224 @@ def list_disks():
         return jsonify({"error": "Could not list disks"})
 
 
+# ---------------------------------------------------------------------------
+# Backup drives: external USB drives filled by drive_backup.py (recognised by their NTFS label)
+# ---------------------------------------------------------------------------
+import glob as _glob
+import drive_backup
+
+DRIVE_LOG_DIRS = [drive_backup.LOGDIR, "/home/joseph/backup/logs"]   # second one: runs started before the move
+DRIVE_STATE_FILE = CONFIG_DIR / "drives_state.json"                   # last seen capacity of each drive
+NAS_SIZES_FILE = CONFIG_DIR / "nas_sizes.json"
+nas_sizes = {}
+nas_sizes_lock = threading.Lock()
+
+
+def _drive_sources():
+    out = {}
+    for d in drive_backup.DRIVES.values():
+        for src, name in d["folders"]:
+            out[src] = name
+    return out
+
+
+def _source_bytes(src):
+    if src == "IMMICH":
+        return sum(os.path.getsize(p) if os.path.isfile(p) else int(subprocess.run(
+            ["du", "-sb", p], capture_output=True, text=True).stdout.split()[0])
+            for p in drive_backup.immich_sources())
+    r = subprocess.run(["sudo", "-n", "du", "-sb", os.path.join(drive_backup.NAS, src)], capture_output=True, text=True)
+    return int(r.stdout.split()[0]) if r.stdout.strip() else None
+
+
+def compute_nas_sizes(force=False):
+    """du of every folder the drives back up; slow on big folders, so cached and refreshed every 12 h."""
+    global nas_sizes
+    try:
+        nas_sizes = json.loads(NAS_SIZES_FILE.read_text())
+    except Exception:
+        nas_sizes = {}
+    if not force and nas_sizes and time.time() - nas_sizes.get("_at", 0) < 12 * 3600:
+        return
+    fresh = {}
+    for src in _drive_sources():
+        try:
+            fresh[src] = _source_bytes(src)
+        except Exception:
+            fresh[src] = nas_sizes.get(src)
+    fresh["_at"] = time.time()
+    with nas_sizes_lock:
+        nas_sizes = fresh
+        NAS_SIZES_FILE.write_text(json.dumps(nas_sizes))
+
+
+def _nas_sizes_loop():
+    while True:
+        compute_nas_sizes()
+        time.sleep(3600)
+
+
+FOLDER_LINE = re.compile(r"^(\S+)\s+(ok|FAILED[^\n]*?) in (\d+) min: (\d+|\?) files copied \(([^)]*)\), (\d+|\?) removed, (.+) in total$")
+
+
+def _parse_drive_log(path):
+    info = {"log": path, "folders": {}, "ok": None, "finished": None, "health": "", "checked": ""}
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return None
+    for ln in lines:
+        m = re.match(r'^Backup to "(\w+)".*started (\S+)', ln)
+        if m:
+            info["label"] = m.group(1)
+            info["started"] = datetime.strptime(m.group(2), "%Y-%m-%d_%H%M").astimezone().isoformat()
+            info["dry_run"] = "DRY RUN" in ln
+        elif ln.startswith("Drive health:"):
+            info["health"] = ln.split(":", 1)[1].strip()
+        elif ln.startswith("Checked "):
+            info["checked"] = ln
+        elif ln.startswith("Free on drive:"):
+            info["free_line"] = ln
+        elif ln.startswith("RESULT:"):
+            info["ok"] = ln.split(":", 1)[1].strip() == "OK"
+            info["finished"] = datetime.fromtimestamp(os.path.getmtime(path)).astimezone().isoformat()
+        else:
+            m = FOLDER_LINE.match(ln)
+            if m:
+                info["folders"][m.group(1)] = {"ok": m.group(2) == "ok", "minutes": int(m.group(3)),
+                                               "copied_files": m.group(4), "copied": m.group(5),
+                                               "removed": m.group(6), "total": m.group(7)}
+    return info if "label" in info else None
+
+
+def _drive_logs(label):
+    logs = []
+    for d in DRIVE_LOG_DIRS:
+        logs += _glob.glob(os.path.join(d, f"*-{label}.log"))
+    parsed = [p for p in (_parse_drive_log(x) for x in logs) if p and not p.get("dry_run")]
+    return sorted(parsed, key=lambda p: p["started"], reverse=True)
+
+
+def _running_labels():
+    r = subprocess.run(["pgrep", "-af", "backup.py"], capture_output=True, text=True)
+    out = set()
+    for ln in r.stdout.splitlines():
+        parts = ln.split()
+        if any(p.endswith("backup.py") for p in parts) and "pgrep" not in ln:
+            for label in drive_backup.DRIVES:
+                if label in parts:
+                    out.add(label)
+    return out
+
+
+def _setup_note(label):
+    # The WD drive becomes "Home" once its surface self-test has finished and it has been formatted
+    if label == "Home" and os.path.exists("/home/joseph/drive-check/wd-selftest.log"):
+        last = open("/home/joseph/drive-check/wd-selftest.log").read().strip().splitlines()[-1:]
+        m = re.search(r"(\d+)% of test remaining", last[0]) if last else None
+        if m:
+            return f"Not set up yet: the WD drive is running its surface test ({100 - int(m.group(1))}% done). It gets formatted after that."
+        return "Not set up yet: the WD drive's surface test has finished; formatting is next."
+    return "Not set up yet: plug the drive in and format it with the label “%s”." % label
+
+
+@app.route("/api/drives", methods=["GET"])
+def drives_status():
+    try:
+        state = json.loads(DRIVE_STATE_FILE.read_text())
+    except Exception:
+        state = {}
+    running = _running_labels()
+    with nas_sizes_lock:
+        sizes = dict(nas_sizes)
+    out = []
+    for label, d in drive_backup.DRIVES.items():
+        dev = f"/dev/disk/by-label/{label}"
+        connected = os.path.exists(dev)
+        mnt = None
+        if connected:
+            r = subprocess.run(["findmnt", "-n", "-o", "TARGET", os.path.realpath(dev)], capture_output=True, text=True)
+            mnt = (r.stdout.split() or [None])[0]
+        if mnt:
+            st = os.statvfs(mnt)
+            state[label] = {"total": st.f_blocks * st.f_frsize, "free": st.f_bavail * st.f_frsize,
+                            "seen": datetime.now().astimezone().isoformat()}
+        logs = _drive_logs(label)
+        done = [x for x in logs if x["finished"]]
+        last = done[0] if done else None
+        current = logs[0] if logs and not logs[0]["finished"] and label in running else None
+        folders = []
+        for src, name in d["folders"]:
+            f = {"source": src, "name": name, "bytes": sizes.get(src),
+                 "also_on": [l for l, o in drive_backup.DRIVES.items() if l != label and src in dict(o["folders"])]}
+            if last and name in last["folders"]:
+                f["last"] = last["folders"][name]
+            if current:
+                f["state"] = "done" if name in current["folders"] else "pending"
+            folders.append(f)
+        if current:
+            nxt = next((f for f in folders if f["state"] == "pending"), None)
+            if nxt:
+                nxt["state"] = "copying"
+        total_src = sum(f["bytes"] or 0 for f in folders)
+        cap = state.get(label)
+        item = {"label": label, "name": d["name"], "size": d["size"], "where": d["where"], "folders": folders,
+                "connected": connected, "mount": mnt, "running": label in running,
+                "capacity": cap, "source_bytes": total_src,
+                "last": last and {k: last[k] for k in ("started", "finished", "ok", "health", "checked")},
+                "history": [{"started": x["started"], "finished": x["finished"], "ok": x["ok"]} for x in done[:10]],
+                "current": current and {"started": current["started"], "log": current["log"]},
+                "note": None if (connected or last) else _setup_note(label)}
+        if current and cap:
+            item["current"]["used"] = cap["total"] - cap["free"]
+        out.append(item)
+    try:
+        DRIVE_STATE_FILE.write_text(json.dumps(state))
+    except Exception:
+        pass
+    system = None
+    try:
+        ln = open(os.path.join(drive_backup.NAS, "Backup", "precision-last-run.txt")).read().strip()
+        when_, rest = ln.split(" ", 1)
+        system = {"at": when_, "ok": rest.startswith("OK"), "text": rest}
+    except Exception:
+        pass
+    return jsonify({"drives": out, "system": system, "sizes_at": sizes.get("_at"), "now": datetime.now().isoformat()})
+
+
+@app.route("/api/drives/<label>/backup", methods=["POST"])
+def drive_backup_start(label):
+    if label not in drive_backup.DRIVES:
+        return jsonify({"error": "unknown drive"}), 404
+    if not os.path.exists(f"/dev/disk/by-label/{label}"):
+        return jsonify({"error": f"The {label} drive is not plugged in"}), 400
+    if label in _running_labels():
+        return jsonify({"error": "A backup to this drive is already running"}), 409
+    os.makedirs(drive_backup.LOGDIR, exist_ok=True)
+    out = open(os.path.join(drive_backup.LOGDIR, f"run-{label}.out"), "w")
+    subprocess.Popen([os.sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "drive_backup.py"), label],
+                     stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    return jsonify({"status": "started"})
+
+
+@app.route("/api/drives/<label>/log", methods=["GET"])
+def drive_log(label):
+    logs = _drive_logs(label)
+    if not logs:
+        return jsonify({"log": "No backups to this drive yet."})
+    return jsonify({"log": open(logs[0]["log"], encoding="utf-8", errors="replace").read()})
+
+
+@app.route("/api/drives/sizes/refresh", methods=["POST"])
+def drive_sizes_refresh():
+    threading.Thread(target=compute_nas_sizes, kwargs={"force": True}, daemon=True).start()
+    return jsonify({"status": "started"})
+
+
 if __name__ == "__main__":
     load_config()
     load_sizes_cache()
+    threading.Thread(target=_nas_sizes_loop, daemon=True).start()
     # Compute sizes in background on startup
     threading.Thread(target=compute_all_sizes, daemon=True).start()
     app.run(host="0.0.0.0", port=9999, debug=True)
