@@ -15,9 +15,10 @@
 </head>
 <body>
     <div class="header">
-        <h1><span>Papa</span>Backup</h1>
+        <div class="brand"><h1><span>Papa</span>Backup</h1><div class="brand-ver">v{{ version }}</div></div>
         <div class="header-right">
-            <a class="btn btn-secondary btn-sm" href="/recovery" title="How to rebuild precision, with its package list and settings">&#9881; Recovery guide</a>
+            <a class="btn btn-secondary btn-sm" href="/recovery" title="How to rebuild precision, with its package list and settings">&#9881; Recovery: precision</a>
+            <a class="btn btn-secondary btn-sm" href="/recovery/servers" title="How to rebuild josephpi4, maxistreams, didierhp and pictureframedidier2">&#9881; Recovery: other servers</a>
             <div id="gdriveStatus" class="gdrive-status disconnected">Google Drive: checking...</div>
             <button class="btn btn-secondary btn-sm" onclick="showGdriveSetup()">Setup Google Drive</button>
             <button class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark theme" id="themeBtn">&#9790;</button>
@@ -565,7 +566,7 @@
 
         // ---------------- Backup drives ----------------
         const DRIVE_COLORS = {Media: 'var(--accent)', Home: 'var(--orange)', Offsite: 'var(--green)'};
-        const FOLDER_LABELS = {IMMICH: 'Immich database', 'HomeVideos/OldTapes': 'OldTapes', homeassistant: 'Home Assistant', backups: 'Vaultwarden backups', archive: 'archive', '.papaframe': 'PapaFrame data', 'Backup/precision': 'precision system'};
+        const FOLDER_LABELS = {IMMICH: 'Immich database', 'HomeVideos/OldTapes': 'OldTapes', homeassistant: 'Home Assistant', backups: 'Vaultwarden backups', archive: 'archive', '.papaframe': 'PapaFrame data', 'Didier/pictures': "Didier's pictures", 'Backup/precision': 'precision system'};
         let drivesData = null, drivesTimer = null;
 
         function fmtBytes(b) {
@@ -606,11 +607,11 @@
                 if (!e) folders.push(e = {source: f.source, bytes: f.bytes, drives: []});
                 e.drives.push(d.label);
             }));
-            const order = ['Pictures', 'Videos', 'Music', 'IMMICH', 'HomeVideos', 'HomeVideos/OldTapes', 'WorkVideos', 'Backup', 'homeassistant', 'backups', 'archive', '.papaframe'];
+            const order = ['Pictures', 'Videos', 'Music', 'IMMICH', 'HomeVideos', 'HomeVideos/OldTapes', 'WorkVideos', 'Backup', 'homeassistant', 'backups', 'archive', '.papaframe', 'Didier/pictures'];
             folders.sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source));
             document.getElementById('dmFolders').innerHTML = folders.map(f => `
-                <div class="dm-folder${f.source.includes('/') ? ' sub' : ''}" data-src="${esc(f.source)}">
-                    <span class="dm-fname">${f.source.includes('/') ? '↳ ' : ''}${esc(FOLDER_LABELS[f.source] || f.source)}</span>
+                <div class="dm-folder${f.source.startsWith('HomeVideos/') ? ' sub' : ''}" data-src="${esc(f.source)}">
+                    <span class="dm-fname">${f.source.startsWith('HomeVideos/') ? '↳ ' : ''}${esc(FOLDER_LABELS[f.source] || f.source)}</span>
                     <span class="dm-fsize">${fmtBytes(f.bytes)}</span>
                     <span class="dm-dots">${f.drives.map(l => `<i style="background:${DRIVE_COLORS[l]}" title="${l}"></i>`).join('')}</span>
                     ${f.source === 'Backup' && drivesData.system ? `<span class="dm-sys ${drivesData.system.ok ? 'ok' : 'fail'}" title="${esc(drivesData.system.text)}">${drivesData.system.ok ? '✓' : '✗'} includes precision system backup, ${ago(drivesData.system.at)}, and the 4 other servers</span>` : ''}
@@ -744,7 +745,7 @@
         async function loadServers() {
             let data;
             try { data = await (await fetch('/api/servers')).json(); } catch { return; }
-            const anyRun = data.servers.some(x => x.running);
+            const anyRun = data.servers.some(x => x.running || (x.pictures && x.pictures.running));
             document.getElementById('srvGrid').innerHTML = data.servers.map(x => {
                 let pill, cls, line;
                 if (x.running) { pill = 'Backing up now'; cls = 'run'; }
@@ -760,13 +761,31 @@
                     line = `<div class="dc-last none"><b>No backup yet</b></div>`;
                 }
                 const warn = x.warning ? `<div class="dc-health">Note: ${esc(x.warning)}</div>` : '';
+                let pics = '';
+                if (x.pictures && x.pictures.total) {
+                    const P = x.pictures, pct = Math.min(100, P.done / P.total * 100);
+                    const night = 3 * 3600 * 8e6;                       // ~8 MB/s for 3 h
+                    const nights = Math.ceil((P.total - P.done) / night);
+                    let st;
+                    if (P.running) st = `<b class="run">● Copying now</b> · ${fmtBytes(P.copied_tonight || 0)} tonight · stops ${new Date(P.until).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
+                    else if (P.state === 'complete') st = `<b class="ok">✓ Complete</b> · new photos are copied each night`;
+                    else if (P.state === 'error') st = `<b class="bad">✗ Last night failed</b> · retries ${when(P.next)}`;
+                    else st = `Next window ${when(P.next)} (02:00–05:00 Paris)${P.state === 'paused' ? ` · last night ${fmtBytes(P.copied_last_night || P.copied_tonight || 0)}` : ''}`;
+                    pics = `<div class="srv-pics">
+                        <div class="srv-pics-head"><span>Didier's pictures → <code>${esc(P.dest)}</code></span><span>${pct.toFixed(pct < 10 ? 1 : 0)}%</span></div>
+                        <div class="dc-bar thin"><div class="${P.running ? 'anim' : ''}" style="width:${pct.toFixed(2)}%;background:var(--green)"></div></div>
+                        <div class="dc-barlbl"><span>${fmtBytes(P.done)} of ${fmtBytes(P.total)}</span><span>${P.state === 'complete' ? '' : '≈ ' + nights + ' night' + (nights === 1 ? '' : 's') + ' left'}</span></div>
+                        <div class="srv-pics-st">${st}</div>
+                        <div class="srv-pics-st dim">Then copied to the Home (WD) drive with its next backup</div>
+                    </div>`;
+                }
                 return `<div class="drive-card srv-card" style="--dc:var(--accent)">
                     <div class="dc-head"><div class="dc-title"><div class="dc-name">${esc(x.name)}</div><div class="dc-meta">${esc(x.desc)}</div></div>
                         <span class="dc-pill ${cls}">${pill}</span></div>
                     ${line}
                     <div class="srv-flow"><span>From</span><div class="srv-paths">${x.paths.map(p => `<code>${esc(p)}</code>`).join(' ')}</div>
                         <span>To</span><div class="srv-dest"><code>/nas/Backup/servers/${esc(x.name)}/</code><small>on the NAS, then copied to the Media &amp; Home drives</small></div></div>
-                    ${warn}
+                    ${warn}${pics}
                     <div class="dc-actions"><button class="btn btn-secondary btn-sm" onclick="serverBackup('${x.name}')" ${x.running ? 'disabled' : ''}>Back up now</button></div>
                 </div>`;
             }).join('');

@@ -13,6 +13,14 @@ from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 
+VERSION = "3.0"
+
+
+@app.context_processor
+def _inject_version():
+    return {"version": VERSION}
+
+
 CONFIG_DIR = Path.home() / ".config" / "papabackup"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_DIR = CONFIG_DIR / "logs"
@@ -1198,7 +1206,7 @@ def drives_status():
                 "last": last and {k: last[k] for k in ("started", "finished", "ok", "health", "checked")},
                 "history": [{"started": x["started"], "finished": x["finished"], "ok": x["ok"]} for x in done[:10]],
                 "current": current and {"started": current["started"], "log": current["log"]},
-                "note": _setup_note(label) if (label == "Home" and not mnt) or not (connected or last) else None,
+                "note": None if (last or mnt) else _setup_note(label),
                 "smart": _smart(label) if mnt else None}
         if current and cap:
             item["current"]["used"] = cap["total"] - cap["free"]
@@ -1353,8 +1361,32 @@ def _servers_status():
         x = dict(st.get(name, {}))
         x.update(name=name, desc=s["desc"], paths=s["paths"],
                  running=name in busy and bool(x.get("running_since")))
+        if name == "didierhp":
+            x["pictures"] = _didier_pictures()
         out.append(x)
     return out
+
+
+DIDIER_PICS_STATUS = Path("/nas/Didier/pictures-sync.json")
+
+
+def _didier_pictures():
+    """Progress of the night-only copy of Didier's pictures (didier_pictures_sync.sh, 02:00-05:00 Paris)."""
+    from zoneinfo import ZoneInfo
+    try:
+        st = json.loads(DIDIER_PICS_STATUS.read_text())
+    except Exception:
+        return None
+    st["running"] = subprocess.run(["systemctl", "is-active", "--quiet", "didier-pictures.service"]).returncode == 0
+    paris = ZoneInfo("Europe/Paris")
+    now = datetime.now(paris)
+    nxt = now.replace(hour=2, minute=0, second=0, microsecond=0)
+    if nxt <= now:
+        from datetime import timedelta
+        nxt += timedelta(days=1)
+    st["next"] = nxt.isoformat()
+    st["dest"] = "/nas/Didier/pictures/"
+    return st
 
 
 @app.route("/api/servers", methods=["GET"])

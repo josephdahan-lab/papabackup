@@ -4,7 +4,7 @@
   Media (Seagate 4 TB):  Pictures, Videos, Music, Immich database, HomeVideos/OldTapes, Backup, homeassistant,
                          backups (Vaultwarden), archive, .papaframe
   Home  (WD 4 TB):       HomeVideos, WorkVideos, Backup (includes precision's system backup and the other
-                         servers), homeassistant, backups (Vaultwarden), archive, .papaframe
+                         servers), homeassistant, backups (Vaultwarden), archive, .papaframe, Didier/pictures
 
 For each folder: copy new and changed files, and remove files that are gone from the NAS. Removed or replaced
 files are not lost straight away: they move to .deleted/<date>/ on the drive (empty it when space runs low).
@@ -23,7 +23,8 @@ DRIVES = {
     'Home': dict(name='WD My Passport', size='4 TB', where='At home',
                  folders=[('HomeVideos', 'HomeVideos'), ('WorkVideos', 'WorkVideos'), ('Backup', 'Backup'),
                           ('homeassistant', 'homeassistant'), ('backups', 'backups'), ('archive', 'archive'),
-                          ('.papaframe', 'papaframe')]),
+                          ('.papaframe', 'papaframe'),
+                          ('Didier/pictures', 'DidierPictures')]),   # copied nightly from didierhp (didier_pictures_sync.sh)
 }
 JOBS = {k: v['folders'] for k, v in DRIVES.items()}
 NAS = '/nas'
@@ -74,7 +75,7 @@ def immich_sources():
 
 def rsync(src, dst, deleted_dir):
     cmd = ['sudo', 'nice', '-n', '10', 'ionice', '-c3', 'rsync', '-rt', '--modify-window=2', '--delete', '--delete-delay',
-           '--exclude=.zfs', '--exclude=.Trash-*', '--exclude=@eaDir', '--info=stats2,progress0', '--human-readable']
+           '--exclude=.zfs', '--exclude=.Trash-*', '--exclude=@eaDir', '--exclude=.rsync-partial', '--info=stats2,progress0', '--human-readable']
     if deleted_dir:
         cmd += ['--backup', f'--backup-dir={deleted_dir}']
     if DRY:

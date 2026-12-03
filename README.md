@@ -2,7 +2,7 @@
 
 A self-hosted backup utility with a web interface for managing backups of your Linux servers and files.
 
-**Version 2.1**
+**Version 3.0**
 
 ## Features
 
@@ -21,6 +21,18 @@ A self-hosted backup utility with a web interface for managing backups of your L
 - **Per-Job Size Refresh** — Recalculate sizes per job with a dedicated Refresh button
 - **Light/Dark Theme** — Toggle between light and dark UI themes
 - **Live Logs** — View backup progress and logs in real time
+- **Backup Drives** — Back up the NAS to USB drives recognised by their NTFS label (readable on Windows too), with a visual map of which folders go to which drive, progress, last backup, checksum spot checks, bad-sector watch and a **Safely remove** button
+- **Nightly System Backup** — Everything needed to rebuild this server (`/etc`, home folder, Jellyfin, package lists, disk layout), plus a step-by-step **Recovery guide** page
+- **Other Servers** — Nightly backup of the settings, apps and scripts of the other servers over Tailscale, with their own recovery guide
+- **Didier's Pictures** — Night-only copy (02:00–05:00 Paris time) of a remote photo library, with progress
+- **Scheduled Google Drive jobs** — Cron-driven runs that report real success or failure
+
+## Changelog
+
+- **3.0** — Backup drives dashboard and USB drive backups, safe drive removal, nightly system backup, recovery guides for precision and the other servers, nightly server backups, night-only copy of Didier's pictures, version shown under the title
+- **2.1** — Live progress, last backup tracking, per-directory sizes
+- **2.0** — Date filtering fixes, file preview, source toggles, light/dark theme
+- **1.0** — First release
 
 ## Requirements
 

@@ -16,6 +16,7 @@ It has two parts that fail separately:
 | Older versions of everything on the NAS | ZFS snapshots: 24 hourly, 30 daily, 6 monthly (`ls /nas/.zfs/snapshot`) | sanoid |
 | Pictures, Videos, Music, Immich DB, OldTapes, Backup, homeassistant, backups, archive, .papaframe | **Media** drive (Seagate 4 TB, NTFS) | PapaBackup → Backup Drives |
 | HomeVideos, WorkVideos, Backup, homeassistant, backups, archive, .papaframe | **Home** drive (WD 4 TB, NTFS) | PapaBackup → Backup Drives |
+| Didier's pictures (copied from didierhp, 02:00-05:00 Paris time each night) | `/nas/Didier/pictures/` and the **Home** drive | `papabackup/didier_pictures_sync.sh`, systemd timer `didier-pictures.timer` |
 | The other servers (josephpi4, maxistreams, didierhp, pictureframedidier2) | `/nas/Backup/servers/`, so also on both drives. Their own guide: PapaBackup → Recovery guide → Other servers | `papabackup/servers_backup.py`, root crontab, nightly 00:30 |
 | Immich database dumps | `/nas/immich/backups/` (daily) and on the Media drive | Immich itself |
 | Vaultwarden vault | `/nas/backups/vaultwarden/` (30 days) and encrypted on Google Drive `papabackup/vaultwarden/encrypted` | `vaultwarden/backup.sh`, nightly 02:30 |

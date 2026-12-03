@@ -164,7 +164,7 @@ These are deliberately left out for now and can be added later.
 
 | What | Size | Note |
 |---|---|---|
-| didierhp: Didier's pictures | 710 GB | The only copy is his USB drive. Can be added later (about 2 days for the first copy over the internet) |
+| didierhp: Didier's pictures | 690 GB | **Now copied separately**: every night 02:00–05:00 Paris time to `/nas/Didier/pictures/`, then onto the Home drive. To refill his drive: `rsync -rt --info=progress2 joseph@100.114.62.98:/nas/Didier/pictures/ /mnt/data/pictures/` |
 | didierhp: rest of the photo drive (`duplicates`, `photos`, `Trash`, `documents`, `gopro`) | ~1.5 TB | Old PC dumps, iPhone backups, duplicates |
 | maxistreams: movies and TV | 2.7 TB | Can be downloaded again |
 | pictureframedidier2: photo drive | 33 GB | Probably also in Didier's pictures |

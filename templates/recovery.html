@@ -15,16 +15,19 @@
 </head>
 <body>
     <div class="header">
-        <h1><a href="/" class="home-link"><span>Papa</span>Backup</a></h1>
+        <div class="brand"><h1><a href="/" class="home-link"><span>Papa</span>Backup</a></h1><div class="brand-ver">v{{ version }}</div></div>
         <div class="header-right">
             <a class="btn btn-secondary btn-sm" href="/">&larr; Backups</a>
-            {% if servers %}<a class="btn btn-secondary btn-sm" href="/recovery">precision guide</a>{% else %}<a class="btn btn-secondary btn-sm" href="/recovery/servers">Other servers</a>{% endif %}
             <a class="btn btn-secondary btn-sm" href="/recovery/file/{{ md_name or 'RECOVERY.md' }}" target="_blank">Plain text</a>
             <button class="btn btn-secondary btn-sm" onclick="window.print()">Print</button>
             <button class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark theme" id="themeBtn">&#9790;</button>
         </div>
     </div>
 
+    <div class="rec-tabs">
+        <a href="/recovery" class="{{ '' if servers else 'active' }}">precision <span>this server, the NAS</span></a>
+        <a href="/recovery/servers" class="{{ 'active' if servers else '' }}">Other servers <span>josephpi4 · maxistreams · didierhp · pictureframedidier2</span></a>
+    </div>
     <div class="rec-wrap">
         <nav class="rec-toc" id="toc">
             <div class="rec-toc-head">On this page</div>
