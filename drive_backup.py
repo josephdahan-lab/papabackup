@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Back up the NAS to whichever backup drive is plugged in (recognised by its NTFS label).
 
-  Media (Seagate 4 TB):  Pictures, Videos, Music, Immich database
-  Home  (WD 4 TB):       HomeVideos, WorkVideos, Backup (includes precision's system backup), homeassistant,
+  Media (Seagate 4 TB):  Pictures, Videos, Music, Immich database, HomeVideos/OldTapes, Backup, homeassistant,
                          backups (Vaultwarden), archive, .papaframe
-  Offsite (1 TB):        Backup, HomeVideos/OldTapes, Immich database, homeassistant, backups (Vaultwarden)
+  Home  (WD 4 TB):       HomeVideos, WorkVideos, Backup (includes precision's system backup and the other
+                         servers), homeassistant, backups (Vaultwarden), archive, .papaframe
 
 For each folder: copy new and changed files, and remove files that are gone from the NAS. Removed or replaced
 files are not lost straight away: they move to .deleted/<date>/ on the drive (empty it when space runs low).
@@ -16,14 +16,14 @@ import datetime, glob, hashlib, os, random, re, shutil, subprocess, sys, time
 # Each backup drive is recognised by its NTFS label. Used by the PapaBackup web page too.
 DRIVES = {
     'Media': dict(name='Seagate Expansion', size='4 TB', where='At home',
-                  folders=[('Pictures', 'Pictures'), ('Videos', 'Videos'), ('Music', 'Music'), ('IMMICH', 'Immich')]),
+                  folders=[('Pictures', 'Pictures'), ('Videos', 'Videos'), ('Music', 'Music'), ('IMMICH', 'Immich'),
+                           # the irreplaceable / small folders, so they are on both drives
+                           ('HomeVideos/OldTapes', 'OldTapes'), ('Backup', 'Backup'), ('homeassistant', 'homeassistant'),
+                           ('backups', 'backups'), ('archive', 'archive'), ('.papaframe', 'papaframe')]),
     'Home': dict(name='WD My Passport', size='4 TB', where='At home',
                  folders=[('HomeVideos', 'HomeVideos'), ('WorkVideos', 'WorkVideos'), ('Backup', 'Backup'),
                           ('homeassistant', 'homeassistant'), ('backups', 'backups'), ('archive', 'archive'),
                           ('.papaframe', 'papaframe')]),
-    'Offsite': dict(name='1 TB drive', size='1 TB', where='Offsite',
-                    folders=[('Backup', 'Backup'), ('HomeVideos/OldTapes', 'OldTapes'), ('IMMICH', 'Immich'),
-                             ('homeassistant', 'homeassistant'), ('backups', 'backups')]),
 }
 JOBS = {k: v['folders'] for k, v in DRIVES.items()}
 NAS = '/nas'

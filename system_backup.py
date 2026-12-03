@@ -7,7 +7,9 @@ Writes /nas/Backup/precision/ (root-only, mode 700):
   jellyfin/            /var/lib/jellyfin (library database copied safely while running; trickplay previews left out)
   info/                crontabs, installed packages, disks and ZFS layout, docker containers, service list
   RECOVERY.md          step-by-step rebuild guide (copied from the PapaBackup folder)
-The NAS's ZFS snapshots (30 daily, 6 monthly) keep older versions of all of this; the Home and Offsite backup
+Also /nas/Backup/precision-shared/ (owned by joseph): Jellyfin, info/ and RECOVERY.md for PapaBackup's Google Drive
+job and its Recovery page.
+The NAS's ZFS snapshots (30 daily, 6 monthly) keep older versions of all of this; the Media and Home backup
 drives copy it together with the rest of /nas/Backup.  Run as root:  sudo python3 system_backup.py
 """
 import datetime, os, shutil, sqlite3, subprocess, sys, tempfile, time
@@ -110,6 +112,19 @@ def main():
     rb = os.path.join(HERE, 'RECOVERY.md')
     if os.path.exists(rb):
         shutil.copy(rb, os.path.join(DEST, 'RECOVERY.md'))
+
+    # A copy PapaBackup (user joseph) may read: Jellyfin for the Google Drive job, and the rebuild facts and guide
+    # for the web page. Owned by joseph, mode 700; no /etc, no home folder secrets.
+    shared = os.path.join(os.path.dirname(DEST), 'precision-shared')
+    os.makedirs(shared, exist_ok=True)
+    own = ['--chown=joseph:joseph', '--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=']
+    for src, dst in ((jf + '/', 'jellyfin/'), ('/etc/jellyfin/', 'etc-jellyfin/'), (info + '/', 'info/')):
+        r = run(['rsync', '-rlt', '--delete'] + own + [src, os.path.join(shared, dst)])
+        if r.returncode not in (0, 24):
+            problems.append(f'shared {dst}: ' + r.stderr.strip()[-200:])
+    if os.path.exists(rb):
+        shutil.copy(rb, os.path.join(shared, 'RECOVERY.md'))
+    run(['chown', '-R', 'joseph:joseph', shared]); os.chmod(shared, 0o700)
 
     secs = int(time.time() - t0)
     size = run(['du', '-sb', DEST]).stdout.split()[0]

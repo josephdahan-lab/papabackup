@@ -1085,14 +1085,71 @@ def _running_labels():
 
 
 def _setup_note(label):
-    # The WD drive becomes "Home" once its surface self-test has finished and it has been formatted
-    if label == "Home" and os.path.exists("/home/joseph/drive-check/wd-selftest.log"):
-        last = open("/home/joseph/drive-check/wd-selftest.log").read().strip().splitlines()[-1:]
-        m = re.search(r"(\d+)% of test remaining", last[0]) if last else None
-        if m:
-            return f"Not set up yet: the WD drive is running its surface test ({100 - int(m.group(1))}% done). It gets formatted after that."
-        return "Not set up yet: the WD drive's surface test has finished; formatting is next."
+    # The WD drive becomes "Home" after a full format plus a surface self-test (drive-check/wd_fullformat.sh)
+    if label == "Home" and subprocess.run(["pgrep", "-f", "wd_fullformat.sh"], capture_output=True).returncode == 0:
+        try:
+            lines = open("/home/joseph/drive-check/wd-setup.log", errors="replace").read().replace("\r", "\n").splitlines()
+        except Exception:
+            lines = []
+        pct = [re.findall(r"(\d+)%", l) for l in lines if "Initializing device with zeroes" in l or "%" in l and "remaining" not in l]
+        if any("Starting SMART extended self-test" in l for l in lines[-20:]):
+            try:
+                st = open("/home/joseph/drive-check/wd-selftest.log").read().strip().splitlines()[-1]
+                m = re.search(r"(\d+)% of test remaining", st)
+            except Exception:
+                m = None
+            return "Setting up (step 2 of 2): surface test after the full format" + (f", {100 - int(m.group(1))}% done." if m else ".") + \
+                " If it passes, the first Home backup starts by itself."
+        nums = [int(x) for l in pct for x in l]
+        done = nums[-1] if nums else 0
+        return f"Setting up (step 1 of 2): full format, writing zeros over the whole drive ({done}% done). A surface test follows."
+    if label == "Home" and os.path.exists("/home/joseph/drive-check/wd-setup.log"):
+        last = [l for l in open("/home/joseph/drive-check/wd-setup.log").read().splitlines() if "NOT USABLE" in l or "PASSED" in l][-1:]
+        if last and "NOT USABLE" in last[0]:
+            return "Drive failed its check: " + last[0].split("NOT USABLE: ", 1)[1]
     return "Not set up yet: plug the drive in and format it with the label “%s”." % label
+
+
+SMART_CACHE = {}          # label -> (time, result)
+
+
+def _smart(label):
+    """Bad-sector counts of a plugged-in drive (only drives whose USB box passes SMART through). Cached 30 min.
+    Warns when any sector is unreadable, or when the count of swapped-out sectors grows past what it was first seen at."""
+    now = time.time()
+    if label in SMART_CACHE and now - SMART_CACHE[label][0] < 1800:
+        return SMART_CACHE[label][1]
+    res = None
+    try:
+        dev = re.sub(r"\d+$", "", os.path.realpath(f"/dev/disk/by-label/{label}"))
+        out = subprocess.run(["sudo", "-n", "smartctl", "-H", "-A", "-d", "sat", dev], capture_output=True, text=True, timeout=30).stdout
+        raw = lambda a: next((int(l.split()[-1]) for l in out.splitlines() if len(l.split()) > 2 and l.split()[1] == a), None)
+        realloc, pending, unc = raw("Reallocated_Sector_Ct"), raw("Current_Pending_Sector"), raw("Offline_Uncorrectable")
+        if realloc is not None:
+            base_file = Path(os.path.expanduser("~/.config/papabackup/smart_baseline.json"))
+            try:
+                base = json.loads(base_file.read_text())
+            except Exception:
+                base = {}
+            if label not in base:
+                base[label] = realloc
+                base_file.write_text(json.dumps(base))
+            problems = []
+            if pending:
+                problems.append(f"{pending} unreadable sector{'s' if pending > 1 else ''}")
+            if unc:
+                problems.append(f"{unc} uncorrectable sector{'s' if unc > 1 else ''}")
+            if realloc > base[label]:
+                problems.append(f"swapped-out sectors grew from {base[label]} to {realloc}")
+            if "test result: PASSED" not in out:
+                problems.append("overall health is not PASSED")
+            res = {"ok": not problems, "realloc": realloc, "pending": pending, "unc": unc,
+                   "text": ("Watch out: " + ", ".join(problems) + ". Don't rely on this drive alone; replace it soon.") if problems
+                   else f"Surface OK: no unreadable sectors, {realloc} swapped out"}
+    except Exception:
+        res = None
+    SMART_CACHE[label] = (now, res)
+    return res
 
 
 @app.route("/api/drives", methods=["GET"])
@@ -1141,7 +1198,8 @@ def drives_status():
                 "last": last and {k: last[k] for k in ("started", "finished", "ok", "health", "checked")},
                 "history": [{"started": x["started"], "finished": x["finished"], "ok": x["ok"]} for x in done[:10]],
                 "current": current and {"started": current["started"], "log": current["log"]},
-                "note": None if (connected or last) else _setup_note(label)}
+                "note": _setup_note(label) if (label == "Home" and not mnt) or not (connected or last) else None,
+                "smart": _smart(label) if mnt else None}
         if current and cap:
             item["current"]["used"] = cap["total"] - cap["free"]
         out.append(item)
@@ -1174,12 +1232,162 @@ def drive_backup_start(label):
     return jsonify({"status": "started"})
 
 
+@app.route("/api/drives/<label>/eject", methods=["POST"])
+def drive_eject(label):
+    """Safely remove a backup drive: refuse while a backup writes to it, flush, unmount, then power it off."""
+    if label not in drive_backup.DRIVES:
+        return jsonify({"error": "unknown drive"}), 404
+    dev_link = f"/dev/disk/by-label/{label}"
+    if not os.path.exists(dev_link):
+        return jsonify({"ok": True, "message": f"The {label} drive is already unplugged."})
+    if label in _running_labels():
+        return jsonify({"error": "A backup to this drive is running. Wait for it to finish before unplugging."}), 409
+    part = os.path.realpath(dev_link)                                   # e.g. /dev/sdb1
+    disk = "/dev/" + os.path.basename(os.path.dirname(os.path.realpath(f"/sys/class/block/{os.path.basename(part)}")))
+    mnts = subprocess.run(["findmnt", "-n", "-o", "TARGET", "-S", part], capture_output=True, text=True).stdout.split()
+    subprocess.run(["sync"])
+    for m in mnts:
+        r = subprocess.run(["sudo", "-n", "umount", m], capture_output=True, text=True)
+        if r.returncode:
+            users = subprocess.run(["sudo", "-n", "fuser", "-vm", m], capture_output=True, text=True).stderr
+            progs = sorted({l.split()[-1] for l in users.splitlines()[1:] if l.split() and "kernel" not in l})
+            return jsonify({"error": f"The drive is still in use{' by: ' + ', '.join(progs) if progs else ''}. "
+                                     "Close what is using it and try again. Nothing was changed."}), 409
+    r = subprocess.run(["sudo", "-n", "udisksctl", "power-off", "-b", disk], capture_output=True, text=True)
+    if r.returncode:
+        return jsonify({"ok": True, "message": f"Unmounted - safe to unplug now (the drive could not be spun down: "
+                                               f"{r.stderr.strip()[:120]})."})
+    return jsonify({"ok": True, "message": f"The {label} drive is safe to unplug."})
+
+
 @app.route("/api/drives/<label>/log", methods=["GET"])
 def drive_log(label):
     logs = _drive_logs(label)
     if not logs:
         return jsonify({"log": "No backups to this drive yet."})
     return jsonify({"log": open(logs[0]["log"], encoding="utf-8", errors="replace").read()})
+
+
+# ---------------------------------------------------------------------------
+# Recovery page: RECOVERY.md plus the rebuild facts the nightly system backup collects
+# ---------------------------------------------------------------------------
+RECOVERY_MD = Path(__file__).with_name("RECOVERY.md")
+SYSTEM_INFO_DIR = Path(drive_backup.NAS) / "Backup" / "precision-shared" / "info"
+SYSTEM_INFO_FILES = {   # file -> (title, what it is for)
+    "apt-manual-packages.txt": ("Installed packages", "Everything installed on purpose with apt. Reinstall with the command below."),
+    "apt-sources.txt": ("Package sources", "Extra apt repositories (Docker, Jellyfin, Tailscale, NodeSource, GitHub CLI, Claude)."),
+    "services.txt": ("Enabled services", "Every systemd service and timer that starts on boot."),
+    "docker.txt": ("Docker containers", "Containers, images, their compose folders and data mounts."),
+    "crontab-joseph.txt": ("Scheduled jobs (joseph)", "Restore with: crontab crontab-joseph.txt"),
+    "crontab-root.txt": ("Scheduled jobs (root)", "Restore with: sudo crontab crontab-root.txt"),
+    "disks.txt": ("Disks and ZFS", "Disk layout, ZFS pool, datasets and their settings."),
+    "network.txt": ("Network", "IP addresses and Tailscale devices."),
+    "git-repos.txt": ("App repositories", "GitHub repos of the apps and their uncommitted changes."),
+    "dpkg-selections.txt": ("All packages (full list)", "Every installed package, including dependencies."),
+    "pip-user-packages.txt": ("Python packages (user)", "pip packages installed for joseph."),
+    "snap-list.txt": ("Snaps", "Installed snap packages."),
+}
+
+
+def _nested_fences(md):
+    """python-markdown only understands ``` blocks at the left margin; turn the ones inside list items into
+    indented code blocks (8 spaces = list content + code) so they render as code within their step."""
+    out, lines, i = [], md.split("\n"), 0
+    while i < len(lines):
+        m = re.match(r"^( +)```", lines[i])
+        if not m:
+            out.append(lines[i]); i += 1; continue
+        ind = len(m.group(1)); i += 1
+        block = []
+        while i < len(lines) and not re.match(r"^ *```\s*$", lines[i]):
+            block.append(lines[i][ind:] if lines[i][:ind].strip() == "" else lines[i].lstrip()); i += 1
+        i += 1
+        pad = " " * (((ind + 3) // 4) * 4 + 4)      # list content indent (multiple of 4) + 4 for code
+        out += [""] + [pad + b for b in block] + [""]
+    return "\n".join(out)
+
+
+@app.route("/recovery")
+def recovery_page():
+    import markdown
+    html = markdown.markdown(_nested_fences(RECOVERY_MD.read_text()), extensions=["tables", "fenced_code", "toc", "sane_lists"])
+    sections = []
+    for fname, (title, desc) in SYSTEM_INFO_FILES.items():
+        p = SYSTEM_INFO_DIR / fname
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            continue
+        if not text.strip():
+            continue
+        sections.append({"file": fname, "id": fname.rsplit(".", 1)[0], "title": title, "desc": desc, "text": text,
+                         "lines": len(text.strip().splitlines()),
+                         "pkgs": text.split() if fname == "apt-manual-packages.txt" else None})
+    last = None
+    try:
+        last = (Path(drive_backup.NAS) / "Backup" / "precision-last-run.txt").read_text().strip()
+    except OSError:
+        pass
+    return render_template("recovery.html", guide=html, sections=sections, last=last)
+
+
+SERVERS_STATUS = Path("/nas/Backup/servers/status.json")
+SERVERS_MD = Path(__file__).parent / "SERVERS-RECOVERY.md"
+
+
+def _servers_status():
+    try:
+        st = json.loads(SERVERS_STATUS.read_text())
+    except Exception:
+        st = {}
+    import servers_backup
+    r = subprocess.run(["pgrep", "-af", "python3 .*servers_backup.py"], capture_output=True, text=True).stdout
+    busy = set()
+    for l in r.splitlines():
+        if "sudo" in l.split()[1:2]:
+            continue
+        args = [a for a in l.split("servers_backup.py", 1)[1].split() if not a.startswith("-")]
+        busy |= set(args or servers_backup.SERVERS)
+    out = []
+    for name, s in servers_backup.SERVERS.items():
+        x = dict(st.get(name, {}))
+        x.update(name=name, desc=s["desc"], paths=s["paths"],
+                 running=name in busy and bool(x.get("running_since")))
+        out.append(x)
+    return out
+
+
+@app.route("/api/servers", methods=["GET"])
+def servers_status():
+    return jsonify({"servers": _servers_status()})
+
+
+@app.route("/api/servers/<name>/backup", methods=["POST"])
+def servers_backup_now(name):
+    import servers_backup
+    if name not in servers_backup.SERVERS:
+        return jsonify({"error": "unknown server"}), 404
+    subprocess.Popen(["sudo", "-n", "setsid", "python3", str(Path(__file__).parent / "servers_backup.py"), name],
+                     stdout=open("/home/joseph/.config/papabackup/logs/servers-manual.log", "a"), stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+    return jsonify({"status": "started"})
+
+
+@app.route("/recovery/servers")
+def recovery_servers_page():
+    import markdown
+    html = markdown.markdown(_nested_fences(SERVERS_MD.read_text()), extensions=["tables", "fenced_code", "toc", "sane_lists"])
+    return render_template("recovery.html", guide=html, sections=[], last=None, servers=_servers_status(),
+                           page_title="Rebuilding the other servers", md_name="SERVERS-RECOVERY.md")
+
+
+@app.route("/recovery/file/<name>")
+def recovery_file(name):
+    if name not in SYSTEM_INFO_FILES and name not in ("RECOVERY.md", "SERVERS-RECOVERY.md"):
+        return "not found", 404
+    p = RECOVERY_MD if name == "RECOVERY.md" else SERVERS_MD if name == "SERVERS-RECOVERY.md" else SYSTEM_INFO_DIR / name
+    return app.response_class(p.read_text(errors="replace"), mimetype="text/plain; charset=utf-8",
+                              headers={"Content-Disposition": f'inline; filename="{name}"'})
 
 
 @app.route("/api/drives/sizes/refresh", methods=["POST"])

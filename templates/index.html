@@ -17,6 +17,7 @@
     <div class="header">
         <h1><span>Papa</span>Backup</h1>
         <div class="header-right">
+            <a class="btn btn-secondary btn-sm" href="/recovery" title="How to rebuild precision, with its package list and settings">&#9881; Recovery guide</a>
             <div id="gdriveStatus" class="gdrive-status disconnected">Google Drive: checking...</div>
             <button class="btn btn-secondary btn-sm" onclick="showGdriveSetup()">Setup Google Drive</button>
             <button class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark theme" id="themeBtn">&#9790;</button>
@@ -36,6 +37,12 @@
             <svg class="dm-links" id="dmLinks" aria-hidden="true"></svg>
             <div class="dm-col dm-drives" id="dmDrives"><div class="dm-empty">Loading…</div></div>
         </div>
+
+        <div class="section-title drives-title">
+            <span>Other Servers</span>
+            <span class="drives-sub">settings, apps and scripts needed to rebuild them · nightly 00:30 → NAS <code>/nas/Backup/servers/</code> → Media &amp; Home drives · <a href="/recovery/servers">restore guide</a></span>
+        </div>
+        <div class="srv-grid" id="srvGrid"><div class="dm-empty">Loading…</div></div>
 
         <div class="section-title">Backup Jobs</div>
         <div id="jobsGrid" class="jobs-grid"></div>
@@ -606,7 +613,7 @@
                     <span class="dm-fname">${f.source.includes('/') ? '↳ ' : ''}${esc(FOLDER_LABELS[f.source] || f.source)}</span>
                     <span class="dm-fsize">${fmtBytes(f.bytes)}</span>
                     <span class="dm-dots">${f.drives.map(l => `<i style="background:${DRIVE_COLORS[l]}" title="${l}"></i>`).join('')}</span>
-                    ${f.source === 'Backup' && drivesData.system ? `<span class="dm-sys ${drivesData.system.ok ? 'ok' : 'fail'}" title="${esc(drivesData.system.text)}">${drivesData.system.ok ? '✓' : '✗'} includes precision system backup, ${ago(drivesData.system.at)}</span>` : ''}
+                    ${f.source === 'Backup' && drivesData.system ? `<span class="dm-sys ${drivesData.system.ok ? 'ok' : 'fail'}" title="${esc(drivesData.system.text)}">${drivesData.system.ok ? '✓' : '✗'} includes precision system backup, ${ago(drivesData.system.at)}, and the 4 other servers</span>` : ''}
                 </div>`).join('');
 
             document.getElementById('dmDrives').innerHTML = drives.map(d => {
@@ -614,7 +621,7 @@
                 let pill, cls;
                 if (d.running) { pill = 'Backing up now'; cls = 'run'; }
                 else if (d.connected) { pill = 'Plugged in'; cls = 'on'; }
-                else if (d.note) { pill = 'Not set up'; cls = 'off'; }
+                else if (d.note) { pill = d.note.startsWith('Setting up') ? 'Setting up' : d.note.startsWith('Drive failed') ? 'Failed check' : 'Not set up'; cls = 'off'; }
                 else { pill = 'Not plugged in'; cls = 'off'; }
                 const cap = d.capacity;
                 const used = cap ? cap.total - cap.free : 0;
@@ -655,7 +662,8 @@
                 }).join('');
 
                 const hist = d.history.length > 1 ? `<div class="dc-hist" title="Recent backups">${d.history.slice(0, 10).reverse().map(h => `<i class="${h.ok ? 'ok' : 'fail'}" title="${when(h.finished)}${h.ok ? '' : ' (problems)'}"></i>`).join('')}</div>` : '';
-                const health = d.last && d.last.health ? `<div class="dc-health">Drive health: ${esc(d.last.health)}</div>` : '';
+                const health = d.smart ? `<div class="dc-health ${d.smart.ok ? 'ok' : 'bad'}">${d.smart.ok ? '✓' : '⚠'} ${esc(d.smart.text)}</div>`
+                    : d.last && d.last.health ? `<div class="dc-health">Drive health: ${esc(d.last.health)}</div>` : '';
 
                 return `<div class="drive-card" data-label="${d.label}" style="--dc:${color}">
                     <div class="dc-head">
@@ -671,6 +679,7 @@
                     <div class="dc-actions">
                         <button class="btn btn-primary btn-sm" onclick="startDriveBackup('${d.label}')" ${d.connected && !d.running ? '' : 'disabled'} title="${d.connected ? '' : 'Plug the drive in first'}">Back up now</button>
                         <button class="btn btn-secondary btn-sm" onclick="showDriveLog('${d.label}')">Log</button>
+                        ${d.connected ? `<button class="btn btn-secondary btn-sm dc-eject" onclick="ejectDrive('${d.label}', '${esc(d.name)}')" ${d.running ? 'disabled title="Wait for the backup to finish"' : 'title="Unmount and power off the drive so it can be unplugged"'}>⏏ Safely remove</button>` : ''}
                     </div>
                 </div>`;
             }).join('');
@@ -714,6 +723,15 @@
             setTimeout(loadDrives, 3000);
         }
 
+        async function ejectDrive(label, name) {
+            if (!confirm(`Safely remove the ${name} drive?\n\nIt will be unmounted and powered off. Plug it back in any time; the next backup mounts it again.`)) return;
+            toast('Removing…', 'success');
+            const res = await fetch(`/api/drives/${label}/eject`, {method: 'POST'});
+            const data = await res.json();
+            if (res.ok) alert('✓ ' + data.message); else alert('Not removed: ' + data.error);
+            loadDrives();
+        }
+
         async function showDriveLog(label) {
             document.getElementById('logModalTitle').textContent = `${label} drive — latest backup log`;
             const res = await fetch(`/api/drives/${label}/log`);
@@ -722,8 +740,45 @@
             document.getElementById('logModal').classList.add('active');
         }
 
+
+        async function loadServers() {
+            let data;
+            try { data = await (await fetch('/api/servers')).json(); } catch { return; }
+            const anyRun = data.servers.some(x => x.running);
+            document.getElementById('srvGrid').innerHTML = data.servers.map(x => {
+                let pill, cls, line;
+                if (x.running) { pill = 'Backing up now'; cls = 'run'; }
+                else if (!x.finished) { pill = 'No backup yet'; cls = 'off'; }
+                else if (x.ok) { pill = 'OK'; cls = 'on'; }
+                else { pill = 'Failed'; cls = 'bad'; }
+                if (x.ok) {
+                    const age = (Date.now() - new Date(x.finished)) / 86400000;
+                    line = `<div class="dc-last ok ${age > 3 ? 'warn' : ''}"><b>✓ Last backup ${ago(x.finished)}</b><span>${when(x.finished)} · ${fmtBytes(x.size)} · ${esc(x.copied)} files changed</span></div>`;
+                } else if (x.finished) {
+                    line = `<div class="dc-last fail"><b>✗ Last try ${ago(x.finished)} failed</b><span>${esc(x.error || '')}</span>${x.last_ok ? `<span>Last good backup ${ago(x.last_ok)}</span>` : ''}</div>`;
+                } else {
+                    line = `<div class="dc-last none"><b>No backup yet</b></div>`;
+                }
+                const warn = x.warning ? `<div class="dc-health">Note: ${esc(x.warning)}</div>` : '';
+                return `<div class="drive-card srv-card" style="--dc:var(--accent)">
+                    <div class="dc-head"><div class="dc-title"><div class="dc-name">${esc(x.name)}</div><div class="dc-meta">${esc(x.desc)}</div></div>
+                        <span class="dc-pill ${cls}">${pill}</span></div>
+                    ${line}
+                    <div class="srv-flow"><span>From</span><div class="srv-paths">${x.paths.map(p => `<code>${esc(p)}</code>`).join(' ')}</div>
+                        <span>To</span><div class="srv-dest"><code>/nas/Backup/servers/${esc(x.name)}/</code><small>on the NAS, then copied to the Media &amp; Home drives</small></div></div>
+                    ${warn}
+                    <div class="dc-actions"><button class="btn btn-secondary btn-sm" onclick="serverBackup('${x.name}')" ${x.running ? 'disabled' : ''}>Back up now</button></div>
+                </div>`;
+            }).join('');
+            clearTimeout(window._srvT); window._srvT = setTimeout(loadServers, anyRun ? 10000 : 60000);
+        }
+        async function serverBackup(name) {
+            await fetch(`/api/servers/${name}/backup`, {method: 'POST'});
+            setTimeout(loadServers, 1500);
+        }
         updateThemeIcon();
         loadDrives();
+        loadServers();
         loadConfig();
         loadSizes();
         checkGdrive();

@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ page_title or "Recovery Guide" }} · PapaBackup</title>
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+    <link rel="stylesheet" href="/static/style.css">
+    <script>
+        (function() {
+            var t = localStorage.getItem('papabackup-theme') || 'dark';
+            document.documentElement.setAttribute('data-theme', t);
+        })();
+    </script>
+</head>
+<body>
+    <div class="header">
+        <h1><a href="/" class="home-link"><span>Papa</span>Backup</a></h1>
+        <div class="header-right">
+            <a class="btn btn-secondary btn-sm" href="/">&larr; Backups</a>
+            {% if servers %}<a class="btn btn-secondary btn-sm" href="/recovery">precision guide</a>{% else %}<a class="btn btn-secondary btn-sm" href="/recovery/servers">Other servers</a>{% endif %}
+            <a class="btn btn-secondary btn-sm" href="/recovery/file/{{ md_name or 'RECOVERY.md' }}" target="_blank">Plain text</a>
+            <button class="btn btn-secondary btn-sm" onclick="window.print()">Print</button>
+            <button class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark theme" id="themeBtn">&#9790;</button>
+        </div>
+    </div>
+
+    <div class="rec-wrap">
+        <nav class="rec-toc" id="toc">
+            <div class="rec-toc-head">On this page</div>
+        </nav>
+
+        <main class="rec-main">
+            {% if servers %}
+            <div class="rec-status {{ 'ok' if servers|selectattr('ok')|list|length == servers|length else 'warn' }}">
+                <b>Last server backups:</b>
+                {% for x in servers %}<span class="srv-st" data-at="{{ x.finished or '' }}">{{ '✓' if x.ok else '✗' }} {{ x.name }}<i></i></span>{% if not loop.last %} · {% endif %}{% endfor %}
+                <span class="dim">· a copy of this guide is in <code>/nas/Backup/servers/</code> and on every backup drive</span>
+            </div>
+            {% else %}
+            <div class="rec-status {{ 'ok' if last and ' OK ' in last else 'warn' }}">
+                {% if last %}
+                    <b>Last system backup:</b> <span id="lastRun" data-line="{{ last }}">{{ last }}</span>
+                {% else %}
+                    <b>No system backup found yet.</b> It runs every night at 01:30.
+                {% endif %}
+                <span class="dim">· a copy of this guide is in <code>/nas/Backup/precision/</code> and at the root of every backup drive</span>
+            </div>
+            {% endif %}
+
+            <article class="rec-doc" id="doc">{{ guide | safe }}</article>
+
+            {% if sections %}
+            <h2 id="system-facts" class="rec-facts-title">System facts</h2>
+            <p class="rec-lead">Collected from precision by the nightly system backup. These are what step&nbsp;4 onwards of Case&nbsp;1 needs.</p>
+
+            {% for s in sections %}
+            <section class="rec-fact" id="{{ s.id }}">
+                <div class="rec-fact-head">
+                    <div>
+                        <h3>{{ s.title }}</h3>
+                        <div class="dim">{{ s.desc }}</div>
+                    </div>
+                    <div class="rec-fact-actions">
+                        <span class="dim">{{ s.lines }} line{{ '' if s.lines == 1 else 's' }}</span>
+                        <button class="btn btn-secondary btn-sm" data-copy="pre-{{ s.id }}">Copy</button>
+                        <a class="btn btn-secondary btn-sm" href="/recovery/file/{{ s.file }}" download>Download</a>
+                    </div>
+                </div>
+                {% if s.pkgs %}
+                    <div class="rec-chips">{% for p in s.pkgs %}<span>{{ p }}</span>{% endfor %}</div>
+                    <div class="rec-cmd"><code>sudo apt-get install -y --ignore-missing {{ s.pkgs | join(' ') }}</code></div>
+                    <pre id="pre-{{ s.id }}" hidden>{{ s.text }}</pre>
+                {% elif s.lines > 40 %}
+                    <details><summary>Show all {{ s.lines }} lines</summary><pre id="pre-{{ s.id }}">{{ s.text }}</pre></details>
+                {% else %}
+                    <pre id="pre-{{ s.id }}">{{ s.text }}</pre>
+                {% endif %}
+            </section>
+            {% endfor %}
+            {% endif %}
+        </main>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <script>
+        // table of contents from the guide's headings plus the fact sections
+        const toc = document.getElementById('toc');
+        document.querySelectorAll('#doc h2, .rec-facts-title, .rec-fact').forEach(h => {
+            const title = h.classList.contains('rec-fact') ? h.querySelector('h3').textContent : h.textContent;
+            if (!h.id) h.id = title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+            const a = document.createElement('a');
+            a.href = '#' + h.id; a.textContent = title.replace(/^Case (\d) — /, 'Case $1: ');
+            if (h.classList.contains('rec-fact')) a.className = 'sub';
+            toc.appendChild(a);
+        });
+
+        // copy buttons on every command block of the guide
+        document.querySelectorAll('#doc pre').forEach((pre, i) => {
+            pre.id = pre.id || 'doc-pre-' + i;
+            const b = document.createElement('button');
+            b.className = 'btn btn-secondary btn-sm rec-copy'; b.textContent = 'Copy'; b.dataset.copy = pre.id;
+            pre.parentNode.insertBefore(b, pre); pre.parentNode.classList.add('rec-has-copy');
+            const wrap = document.createElement('div'); wrap.className = 'rec-pre';
+            pre.parentNode.insertBefore(wrap, b); wrap.appendChild(b); wrap.appendChild(pre);
+        });
+        document.addEventListener('click', async e => {
+            const b = e.target.closest('[data-copy]'); if (!b) return;
+            const el = document.getElementById(b.dataset.copy);
+            try { await navigator.clipboard.writeText(el.textContent); toast('Copied'); }
+            catch { const r = document.createRange(); r.selectNodeContents(el); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Selected — press Ctrl+C'); }
+        });
+
+        // "2026-11-30T01:30:05+00:00 OK (10.2 GB, 5 s)" -> local time
+        const lr = document.getElementById('lastRun');
+        if (lr) {
+            const [iso, ...rest] = lr.dataset.line.split(' ');
+            const d = new Date(iso);
+            if (!isNaN(d)) lr.textContent = d.toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) + ' — ' + rest.join(' ');
+        }
+
+        document.querySelectorAll('.srv-st').forEach(e => {
+            const d = new Date(e.dataset.at); if (!isNaN(d)) e.querySelector('i').textContent = ' ' + d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+            e.querySelector('i').style.fontStyle = 'normal';
+        });
+        function toast(msg) {
+            const el = document.getElementById('toast'); el.textContent = msg; el.className = 'toast success show';
+            setTimeout(() => el.classList.remove('show'), 1800);
+        }
+        function toggleTheme() {
+            const next = (document.documentElement.getAttribute('data-theme') || 'dark') === 'dark' ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', next);
+            localStorage.setItem('papabackup-theme', next); updateThemeIcon();
+        }
+        function updateThemeIcon() {
+            document.getElementById('themeBtn').innerHTML = (document.documentElement.getAttribute('data-theme') || 'dark') === 'dark' ? '&#9790;' : '&#9728;';
+        }
+        updateThemeIcon();
+    </script>
+</body>
+</html>
