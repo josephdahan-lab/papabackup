@@ -1434,4 +1434,4 @@ if __name__ == "__main__":
     threading.Thread(target=_nas_sizes_loop, daemon=True).start()
     # Compute sizes in background on startup
     threading.Thread(target=compute_all_sizes, daemon=True).start()
-    app.run(host="0.0.0.0", port=9999, debug=True)
+    app.run(host="0.0.0.0", port=9999, debug=False)
