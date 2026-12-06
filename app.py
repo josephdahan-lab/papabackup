@@ -1270,6 +1270,9 @@ def drive_eject(label):
 
 @app.route("/api/drives/<label>/log", methods=["GET"])
 def drive_log(label):
+    # Same check as backup/eject: the label also goes into a glob, so "*" would match every drive's logs
+    if label not in drive_backup.DRIVES:
+        return jsonify({"error": "unknown drive"}), 404
     logs = _drive_logs(label)
     if not logs:
         return jsonify({"log": "No backups to this drive yet."})
