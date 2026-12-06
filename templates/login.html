@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PapaBackup — log in</title>
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+    <link rel="stylesheet" href="/static/style.css">
+    <script>
+        document.documentElement.setAttribute('data-theme', localStorage.getItem('papabackup-theme') || 'dark');
+    </script>
+</head>
+<body>
+    <div class="header">
+        <div class="brand"><h1><span>Papa</span>Backup</h1><div class="brand-ver">v{{ version }}</div></div>
+    </div>
+    <div class="container">
+        <form class="modal" method="post" style="margin: 3rem auto;">
+            <h3>Log in</h3>
+            {% if err %}<p style="color: var(--danger, #e5534b); margin-bottom: 1rem;">{{ err }}</p>{% endif %}
+            {% if first %}<p style="color: var(--text-dim); font-size: 0.85rem; margin-bottom: 1rem;">
+                First login: the password is in <code>{{ path }}</code> on precision.
+                Change it afterwards with <code>python3 ~/papabackup/app.py --set-password</code>.</p>{% endif %}
+            <div class="form-group">
+                <label for="password">Password</label>
+                <input type="password" id="password" name="password" autocomplete="current-password" autofocus required>
+            </div>
+            <button class="btn btn-primary" type="submit">Log in</button>
+        </form>
+    </div>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 A self-hosted backup utility with a web interface for managing backups of your Linux servers and files.
 
-**Version 3.0**
+**Version 3.1**
 
 ## Features
 
@@ -26,9 +26,11 @@ A self-hosted backup utility with a web interface for managing backups of your L
 - **Other Servers** — Nightly backup of the settings, apps and scripts of the other servers over Tailscale, with their own recovery guide
 - **Didier's Pictures** — Night-only copy (02:00–05:00 Paris time) of a remote photo library, with progress
 - **Scheduled Google Drive jobs** — Cron-driven runs that report real success or failure
+- **Login** — Every page and API call needs the password; changes from the page carry a CSRF token, and scripts use an API token
 
 ## Changelog
 
+- **3.1** — Login: a password for the web page (random at first, in `~/.config/papabackup/initial-password.txt`; change it with `python3 app.py --set-password`), CSRF protection on every change, wrong passwords throttled, security headers. `run_job.sh` authenticates with the API token in `~/.config/papabackup/api-token`. The drive log route rejects unknown drive labels
 - **3.0** — Backup drives dashboard and USB drive backups, safe drive removal, nightly system backup, recovery guides for precision and the other servers, nightly server backups, night-only copy of Didier's pictures, version shown under the title
 - **2.1** — Live progress, last backup tracking, per-directory sizes
 - **2.0** — Date filtering fixes, file preview, source toggles, light/dark theme
