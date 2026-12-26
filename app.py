@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
-import getpass
 import hmac
 import json
 import os
 import re
 import secrets
 import subprocess
-import sys
 import threading
 import time
 import shutil
-from datetime import datetime, date, timedelta
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
-from werkzeug.security import check_password_hash, generate_password_hash
+from flask import Flask, jsonify, render_template, request
+
+from papa_auth import PapaAuth
 
 app = Flask(__name__)
 
-VERSION = "3.1"
+VERSION = "3.2"
 
 
 @app.context_processor
 def _inject_version():
-    return {"version": VERSION, "csrf": session.get("csrf", "")}
+    return {"version": VERSION}
 
 
 CONFIG_DIR = Path.home() / ".config" / "papabackup"
@@ -32,17 +32,10 @@ LOG_DIR = CONFIG_DIR / "logs"
 SIZES_CACHE_FILE = CONFIG_DIR / "sizes_cache.json"
 
 # ---------------------------------------------------------------------------
-# Login. Every page and API call needs either a browser login (password,
-# scrypt hash in auth.json) or the API token (api-token, for run_job.sh from
-# cron). Changes from the page also carry the session's CSRF token. Wrong
-# passwords are throttled per address. All these files are owner-only.
-#   python3 app.py --set-password    change the password
+# Login: the shared one of all Papa apps (see github papalogin). run_job.sh (cron) sends the token in
+# api-token, an owner-only file, so the nightly jobs don't depend on the login service.
 # ---------------------------------------------------------------------------
-AUTH_FILE = CONFIG_DIR / "auth.json"
-INITIAL_PASSWORD_FILE = CONFIG_DIR / "initial-password.txt"
 API_TOKEN_FILE = CONFIG_DIR / "api-token"
-SECRET_KEY_FILE = CONFIG_DIR / "secret.key"
-LOGIN_FAILS = {}  # address -> times of recent wrong passwords
 
 
 def _write_private(path, text):
@@ -59,94 +52,19 @@ def _private_value(path):
     return path.read_text().strip()
 
 
-def _password_hash():
-    try:
-        return json.loads(AUTH_FILE.read_text()).get("hash", "")
-    except (OSError, ValueError):
-        return ""
-
-
-def set_password(pw):
-    _write_private(AUTH_FILE, json.dumps({"hash": generate_password_hash(pw, method="scrypt"),
-                                          "changed": datetime.now().isoformat(timespec="seconds")}))
-    INITIAL_PASSWORD_FILE.unlink(missing_ok=True)
-
-
-def _ensure_password():
-    """First start: a random password, left in initial-password.txt until it is changed."""
-    if not _password_hash():
-        pw = secrets.token_urlsafe(12)
-        set_password(pw)
-        _write_private(INITIAL_PASSWORD_FILE, pw + "\n")
-
-
 def _same(a, b):
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-_ensure_password()
 API_TOKEN = _private_value(API_TOKEN_FILE)
-app.secret_key = _private_value(SECRET_KEY_FILE)
-app.config.update(SESSION_COOKIE_NAME="papabackup",  # cookies are shared by every port on the host
-                  SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
-                  PERMANENT_SESSION_LIFETIME=timedelta(days=7))
-
-
-@app.before_request
-def _require_login():
-    if request.endpoint in ("login", "static"):
-        return None
-    token = request.headers.get("X-PapaBackup-Token")
-    if token is not None:
-        return None if _same(token, API_TOKEN) else (jsonify({"error": "wrong API token"}), 401)
-    if not session.get("ok"):
-        if request.path.startswith("/api/"):
-            return jsonify({"error": "login needed"}), 401
-        return redirect(url_for("login", next=request.path))
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf", "")
-        if not _same(sent, session.get("csrf", "")):
-            return jsonify({"error": "The page is out of date. Reload it and try again."}), 400
-    return None
-
-
-@app.after_request
-def _security_headers(r):
-    r.headers["X-Frame-Options"] = "DENY"
-    r.headers["X-Content-Type-Options"] = "nosniff"
-    r.headers["Referrer-Policy"] = "no-referrer"
-    return r
-
-
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    err = None
-    if request.method == "POST":
-        ip = request.remote_addr
-        recent = [t for t in LOGIN_FAILS.get(ip, []) if time.time() - t < 900]
-        if len(recent) >= 5:
-            err = "Too many wrong passwords. Wait 15 minutes."
-        elif check_password_hash(_password_hash(), request.form.get("password", "")):
-            session.clear()
-            session.permanent = True
-            session["ok"] = True
-            session["csrf"] = secrets.token_urlsafe(24)
-            LOGIN_FAILS.pop(ip, None)
-            nxt = request.args.get("next", "/")
-            return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else "/")
-        else:
-            LOGIN_FAILS[ip] = recent + [time.time()]
-            time.sleep(1)
-            err = "Wrong password."
-    first = INITIAL_PASSWORD_FILE.exists()
-    return render_template("login.html", err=err, first=first, path=str(INITIAL_PASSWORD_FILE))
-
-
-@app.route("/logout", methods=["POST"])
-def logout():
-    session.clear()
-    return redirect(url_for("login"))
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024
+PapaAuth("papabackup", version=VERSION,
+         token=lambda r: _same(r.headers.get("X-PapaBackup-Token") or "", API_TOKEN) and re.match(r"/api/backup/[\w-]+(/status)?$", r.path),
+         manage=[("POST", re.compile(r"/api/(config|job/.*|gdrive/.*)$"))],
+         features=[("POST", re.compile(r"/api/backup/[^/]+$"), "Start a backup"), ("POST", re.compile(r"/api/drives/[^/]+/backup$"), "Back up to a drive"),
+                   ("POST", re.compile(r"/api/drives/[^/]+/eject$"), "Eject a drive"), ("POST", re.compile(r"/api/servers/[^/]+/backup$"), "Back up a server"),
+                   ("POST", re.compile(r"/api/job/.*"), "Change a job"), ("GET", re.compile(r"/recovery"), "Recovery guide")]).flask(app)
 
 BACKUP_FILE_EXCLUDES = [
     "*.sql",
@@ -266,20 +184,76 @@ sizes_lock = threading.Lock()
 sizes_computing = False
 
 
+config_lock = threading.RLock()
+
+
 def load_config():
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     if CONFIG_FILE.exists():
         with open(CONFIG_FILE) as f:
             return json.load(f)
     save_config(DEFAULT_CONFIG)
-    return DEFAULT_CONFIG.copy()
+    return json.loads(json.dumps(DEFAULT_CONFIG))
 
 
 def save_config(config):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    _write_private(CONFIG_FILE, json.dumps(config, indent=2))
+
+
+@contextmanager
+def edit_config():
+    """Read, change, save, one at a time: a backup that finishes while somebody edits a job must not undo the edit."""
+    with config_lock:
+        config = load_config()
+        yield config
+        save_config(config)
+
+
+def all_jobs(config):
+    return config["backup_jobs"] + config.get("custom_jobs", [])
+
+
+def find_job(config, job_id):
+    return next((j for j in all_jobs(config) if j["id"] == job_id), None)
+
+
+# What the page may save in a job. These values become arguments of rsync, rclone and docker, so a source must be a
+# full path (never something that reads as an option) and a destination can't be a system folder.
+def _path(v):
+    return isinstance(v, str) and len(v) <= 1000 and v.startswith("/") and not re.search(r"[\x00-\x1f]", v) and ".." not in v.split("/")
+
+
+def _paths(v):
+    return isinstance(v, list) and len(v) <= 500 and all(_path(x) for x in v)
+
+
+def _date(v):
+    return v == "" or (isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d)?)?", v) is not None)
+
+
+JOB_FIELDS = {
+    "enabled": lambda v: isinstance(v, bool), "use_local": lambda v: isinstance(v, bool), "use_gdrive": lambda v: isinstance(v, bool),
+    "date_filter": lambda v: isinstance(v, bool), "stop_container": lambda v: isinstance(v, bool),
+    "name": lambda v: isinstance(v, str) and 0 < len(v.strip()) <= 80,
+    "sources": _paths, "excluded_sources": _paths,
+    "excludes": lambda v: isinstance(v, list) and len(v) <= 200 and all(isinstance(x, str) and 0 < len(x) <= 200 and "\n" not in x for x in v),
+    "destination": lambda v: v == "" or (_path(v) and re.match(r"/(nas|mnt|media|home|run/media|srv)/.", v) is not None),
+    "google_drive_path": lambda v: isinstance(v, str) and re.fullmatch(r"[\w][\w ./-]{0,200}", v) is not None and ".." not in v,
+    "date_from": _date, "date_to": _date,
+    "schedule": lambda v: v in ("manual", "hourly", "daily", "weekly", "monthly"),
+}
+
+
+def bad_field(data):
+    """The first field that can't be saved, or None."""
+    if not isinstance(data, dict):
+        return "the request"
+    return next((k for k, v in data.items() if k not in JOB_FIELDS or not JOB_FIELDS[k](v)), None)
+
+
+@app.errorhandler(400)
+def _bad_request(e):
+    return jsonify({"error": "Not a valid request."}), 400
 
 
 def load_sizes_cache():
@@ -372,9 +346,7 @@ def compute_all_sizes():
     global sizes_computing
     sizes_computing = True
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-
-    for job in all_jobs:
+    for job in all_jobs(config):
         _compute_sizes_for_job(job)
 
     with sizes_lock:
@@ -572,14 +544,11 @@ def run_cmd_with_progress(job_id, cmd, source_name, progress_prefix):
 
 def save_last_backup(job_id, success):
     """Save last backup timestamp to config."""
-    config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    for job in all_jobs:
-        if job["id"] == job_id:
+    with edit_config() as config:
+        job = find_job(config, job_id)
+        if job:
             job["last_backup"] = datetime.now().isoformat()
             job["last_backup_ok"] = success
-            break
-    save_config(config)
 
 
 def run_backup(job, date_from=None, date_to=None):
@@ -720,40 +689,33 @@ def get_config():
     return jsonify(config)
 
 
-@app.route("/api/config", methods=["POST"])
-def update_config():
-    config = request.json
-    save_config(config)
-    return jsonify({"status": "ok"})
-
-
 @app.route("/api/job/<job_id>", methods=["POST"])
 def update_job(job_id):
-    config = load_config()
-    data = request.json
-
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    for job in all_jobs:
-        if job["id"] == job_id:
-            job.update(data)
-            break
-
-    save_config(config)
+    data = request.get_json()
+    bad = bad_field(data)
+    if bad:
+        return jsonify({"error": f"“{bad}” can't be saved like this."}), 400
+    with edit_config() as config:
+        job = find_job(config, job_id)
+        if not job:
+            return jsonify({"error": "Job not found"}), 404
+        job.update(data)
     return jsonify({"status": "ok"})
 
 
 @app.route("/api/job/custom", methods=["POST"])
 def add_custom_job():
-    config = load_config()
-    data = request.json
-    job_id = data.get("name", "custom").lower().replace(" ", "_")
-    job_id = f"custom_{job_id}_{int(time.time())}"
-
+    data = request.get_json()
+    bad = bad_field(data)
+    if bad or not data.get("name") or not data.get("sources"):
+        return jsonify({"error": f"“{bad}” can't be saved like this." if bad else "A name and a source are needed."}), 400
+    slug = re.sub(r"[^a-z0-9]+", "_", data["name"].lower()).strip("_") or "job"
+    job_id = f"custom_{slug}_{int(time.time())}"
     job = {
         "id": job_id,
-        "name": data["name"],
+        "name": data["name"].strip(),
         "enabled": True,
-        "sources": data.get("sources", []),
+        "sources": data["sources"],
         "excludes": data.get("excludes", []) + BACKUP_FILE_EXCLUDES,
         "destination": data.get("destination", ""),
         "google_drive_path": f"papabackup/{job_id}",
@@ -761,21 +723,15 @@ def add_custom_job():
         "use_gdrive": data.get("use_gdrive", False),
         "schedule": "manual",
     }
-
-    if "custom_jobs" not in config:
-        config["custom_jobs"] = []
-    config["custom_jobs"].append(job)
-    save_config(config)
+    with edit_config() as config:
+        config.setdefault("custom_jobs", []).append(job)
     return jsonify({"status": "ok", "job": job})
 
 
 @app.route("/api/job/<job_id>/delete", methods=["POST"])
 def delete_custom_job(job_id):
-    config = load_config()
-    config["custom_jobs"] = [
-        j for j in config.get("custom_jobs", []) if j["id"] != job_id
-    ]
-    save_config(config)
+    with edit_config() as config:
+        config["custom_jobs"] = [j for j in config.get("custom_jobs", []) if j["id"] != job_id]
     return jsonify({"status": "ok"})
 
 
@@ -785,15 +741,21 @@ def start_backup(job_id):
         return jsonify({"error": "Backup already running"}), 409
 
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    job = find_job(config, job_id)
 
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     date_from = data.get("date_from", "")
     date_to = data.get("date_to", "")
+    if not (_date(date_from) and _date(date_to)):
+        return jsonify({"error": "Not a date."}), 400
+    # marked here, not in the thread: two clicks at once would otherwise start it twice
+    with config_lock:
+        if running_jobs.get(job_id, {}).get("status") == "running":
+            return jsonify({"error": "Backup already running"}), 409
+        running_jobs[job_id] = {"status": "running", "started": datetime.now().isoformat(), "progress": ""}
 
     thread = threading.Thread(
         target=run_backup, args=(job, date_from or None, date_to or None),
@@ -837,8 +799,7 @@ def refresh_sizes():
 def compute_job_sizes(job_id):
     """Compute sizes for a single job."""
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    job = find_job(config, job_id)
     if not job:
         return
     _compute_sizes_for_job(job)
@@ -856,14 +817,15 @@ def refresh_job_sizes(job_id):
 @app.route("/api/sizes/filtered", methods=["POST"])
 def get_filtered_size():
     """Get estimated size for a date-filtered backup."""
-    data = request.json
+    data = request.get_json()
     job_id = data.get("job_id")
     date_from = data.get("date_from", "")
     date_to = data.get("date_to", "")
+    if not (_date(date_from) and _date(date_to)):
+        return jsonify({"error": "Not a date."}), 400
 
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    job = find_job(config, job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
@@ -906,14 +868,15 @@ def get_filtered_size():
 @app.route("/api/files/filtered", methods=["POST"])
 def get_filtered_files():
     """Get the exact list of files that would be backed up for a date range."""
-    data = request.json
+    data = request.get_json()
     job_id = data.get("job_id")
     date_from = data.get("date_from", "")
     date_to = data.get("date_to", "")
+    if not (_date(date_from) and _date(date_to)):
+        return jsonify({"error": "Not a date."}), 400
 
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    job = find_job(config, job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
@@ -983,8 +946,7 @@ def get_filtered_files():
 def get_job_subdirs(job_id):
     """List top-level subdirectories for each source in a job, with sizes."""
     config = load_config()
-    all_jobs = config["backup_jobs"] + config.get("custom_jobs", [])
-    job = next((j for j in all_jobs if j["id"] == job_id), None)
+    job = find_job(config, job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
@@ -1554,16 +1516,10 @@ def drive_sizes_refresh():
 
 
 if __name__ == "__main__":
-    if "--set-password" in sys.argv[1:]:
-        pw = getpass.getpass("New PapaBackup password (at least 10 characters): ")
-        if len(pw) < 10 or pw != getpass.getpass("Again: "):
-            sys.exit("Not changed: too short, or the two entries differ.")
-        set_password(pw)
-        print("Password changed.")
-        sys.exit(0)
     load_config()
     load_sizes_cache()
     threading.Thread(target=_nas_sizes_loop, daemon=True).start()
     # Compute sizes in background on startup
     threading.Thread(target=compute_all_sizes, daemon=True).start()
-    app.run(host="0.0.0.0", port=9999, debug=False)
+    from waitress import serve  # Flask's own server is for development only
+    serve(app, host="0.0.0.0", port=int(os.environ.get("PORT", 9999)), threads=8, ident="papabackup")

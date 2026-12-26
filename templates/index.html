@@ -6,24 +6,17 @@
     <title>PapaBackup</title>
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
     <link rel="stylesheet" href="/static/style.css">
-    <meta name="csrf-token" content="{{ csrf }}">
     <script>
         (function() {
             var t = localStorage.getItem('papabackup-theme') || 'dark';
             document.documentElement.setAttribute('data-theme', t);
         })();
-        // Every change sends the session's CSRF token; an expired login goes back to the login page.
+        // A change that was refused says why, wherever it was made.
         (function() {
-            var csrf = document.querySelector('meta[name="csrf-token"]').content;
-            var plainFetch = window.fetch.bind(window);
+            var real = window.fetch.bind(window);
             window.fetch = function(url, opts) {
-                opts = opts || {};
-                var method = (opts.method || 'GET').toUpperCase();
-                if (method !== 'GET' && method !== 'HEAD') {
-                    opts.headers = Object.assign({'X-CSRF-Token': csrf}, opts.headers || {});
-                }
-                return plainFetch(url, opts).then(function(r) {
-                    if (r.status === 401) location.href = '/login?next=' + encodeURIComponent(location.pathname);
+                return real(url, opts).then(function(r) {
+                    if (opts && opts.method === 'POST' && (r.status === 400 || r.status === 403)) r.clone().json().then(function(d) { toast(d.error || 'Refused', 'error'); }).catch(function() {});
                     return r;
                 });
             };
@@ -39,7 +32,6 @@
             <div id="gdriveStatus" class="gdrive-status disconnected">Google Drive: checking...</div>
             <button class="btn btn-secondary btn-sm" onclick="showGdriveSetup()">Setup Google Drive</button>
             <button class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark theme" id="themeBtn">&#9790;</button>
-            <form method="post" action="/logout" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-secondary btn-sm" type="submit">Log out</button></form>
         </div>
     </div>
 
@@ -820,5 +812,6 @@
         loadSizes();
         checkGdrive();
     </script>
+    <script src="/papa-login/bar.js?v=2" defer></script>
 </body>
 </html>
